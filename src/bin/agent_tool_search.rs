@@ -791,7 +791,7 @@ fn cmd_bench(mut args: impl Iterator<Item = String>) {
     let modes = [
         CacheStrategy::NaivePerTurn,
         CacheStrategy::AppendOnly,
-        CacheStrategy::DomainSubagent,
+        CacheStrategy::DomainPartitioned,
         CacheStrategy::TailInjected,
     ];
     let mut reports = Vec::new();

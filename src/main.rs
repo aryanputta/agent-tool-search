@@ -42,7 +42,7 @@ fn print_help() {
          Usage:\n  tool-search bench [--sizes 500,2000,5000] [--warmup N] [--iters N] [--threads N]\n  \
          tool-search search --n 2000 --k 5 [--min-confidence 0.34] --query \"...\"\n  \
          tool-search eval-dataset --corpus tools.jsonl --queries q.jsonl [--threads 4] [--grep-max-queries N]\n  \
-         tool-search eval-multiturn --corpus tools.jsonl --trajectories traj.jsonl [--extra-corpus extra.jsonl] [--extra-limit N] [--k 5]\n  \
+         tool-search eval-multiturn --corpus tools.jsonl --trajectories traj.jsonl [--extra-corpus extra.jsonl] [--extra-limit N] [--k 5] [--tool-output-tokens N] [--include-search-hop]\n  \
          tool-search hardware\n"
     );
 }
@@ -485,6 +485,8 @@ fn cmd_eval_multiturn(mut args: impl Iterator<Item = String>) {
     let mut min_conf: Option<f32> = None;
     let mut max_loaded: Option<usize> = None;
     let mut max_traj: Option<usize> = None;
+    let mut tool_output_tokens = 0u64;
+    let mut include_search_hop = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--corpus" => corpus = PathBuf::from(args.next().unwrap_or_default()),
@@ -495,6 +497,13 @@ fn cmd_eval_multiturn(mut args: impl Iterator<Item = String>) {
             "--min-confidence" => min_conf = args.next().and_then(|x| x.parse().ok()),
             "--max-loaded-tools" => max_loaded = args.next().and_then(|x| x.parse().ok()),
             "--max-trajectories" => max_traj = args.next().and_then(|x| x.parse().ok()),
+            "--tool-output-tokens" => {
+                tool_output_tokens = args
+                    .next()
+                    .and_then(|x| x.parse().ok())
+                    .unwrap_or(tool_output_tokens)
+            }
+            "--include-search-hop" => include_search_hop = true,
             other => {
                 eprintln!("unknown flag {other}");
                 std::process::exit(2);
@@ -546,52 +555,66 @@ fn cmd_eval_multiturn(mut args: impl Iterator<Item = String>) {
         k,
         min_confidence: min_conf,
         max_loaded_tools: max_loaded,
+        tool_output_tokens,
+        include_search_hop,
         ..SessionOpts::default()
     };
-    let mut dump_opts = base_opts.clone();
-    dump_opts.mode = CacheStrategy::FullDump;
-    let mut naive_opts = base_opts.clone();
-    naive_opts.mode = CacheStrategy::NaivePerTurn;
-    let mut ap_opts = base_opts.clone();
-    ap_opts.mode = CacheStrategy::AppendOnly;
-    let mut tail_opts = base_opts.clone();
-    tail_opts.mode = CacheStrategy::TailInjected;
-
-    let dump = eval_multiturn(&tools, &index, &traj, dump_opts);
-    let naive = eval_multiturn(&tools, &index, &traj, naive_opts);
-    let ap = eval_multiturn(&tools, &index, &traj, ap_opts);
-    let tail = eval_multiturn(&tools, &index, &traj, tail_opts);
+    let modes = [
+        CacheStrategy::FullDump,
+        CacheStrategy::NaivePerTurn,
+        CacheStrategy::AppendOnly,
+        CacheStrategy::DomainPartitioned,
+        CacheStrategy::TailInjected,
+    ];
+    let reports: Vec<MultiTurnReport> = modes
+        .into_iter()
+        .map(|mode| {
+            let mut o = base_opts.clone();
+            o.mode = mode;
+            eval_multiturn(&tools, &index, &traj, o)
+        })
+        .collect();
 
     let out = io::stdout();
     let mut w = io::BufWriter::new(out.lock());
-    print_multiturn_tables(&mut w, &dump, &naive, &ap, &tail);
+    print_multiturn_tables(&mut w, &reports);
     let _ = w.flush();
 }
 
-fn print_multiturn_tables(
-    w: &mut impl Write,
-    dump: &MultiTurnReport,
-    naive: &MultiTurnReport,
-    ap: &MultiTurnReport,
-    tail: &MultiTurnReport,
-) {
+fn print_multiturn_tables(w: &mut impl Write, reports: &[MultiTurnReport]) {
+    let Some(head) = reports.first() else {
+        return;
+    };
     let _ = writeln!(w);
     let _ = writeln!(
         w,
-        "  \x1b[1mmulti-turn prompt cache\x1b[0m  ·  real trajectories  ·  tools={}  sessions={}  turns={}  t≥2={}",
-        dump.n_tools, dump.n_sessions, dump.n_turns, dump.n_turns_t2
+        "  \x1b[1mmulti-turn prompt cache\x1b[0m  ·  real trajectories  ·  tools={}  sessions={}  turns={}  t≥2={}  k={}  tool-output-tokens={}  search-hop={}",
+        head.n_tools,
+        head.n_sessions,
+        head.n_turns,
+        head.n_turns_t2,
+        head.k,
+        head.tool_output_tokens,
+        if head.include_search_hop { "on" } else { "off" }
     );
     let _ = writeln!(
         w,
-        "  pricing  Anthropic {} ${:.2}/MTok write {}× read {}×  ·  OpenAI {} ${:.2}/MTok write {}× read {}×",
+        "  pricing  Anthropic {} ${:.2}/MTok write {}× read {}× output ${:.2}/MTok  ·  OpenAI {} ${:.2}/MTok write {}× read {}× output ${:.2}/MTok",
         ANTHROPIC_SONNET.name,
         ANTHROPIC_SONNET.base_usd_per_mtok,
         ANTHROPIC_SONNET.write_mult,
         ANTHROPIC_SONNET.read_mult,
+        ANTHROPIC_SONNET.output_usd_per_mtok,
         OPENAI_GPT4O.name,
         OPENAI_GPT4O.base_usd_per_mtok,
         OPENAI_GPT4O.write_mult,
-        OPENAI_GPT4O.read_mult
+        OPENAI_GPT4O.read_mult,
+        OPENAI_GPT4O.output_usd_per_mtok
+    );
+    let _ = writeln!(
+        w,
+        "         extra tool_search hop bills cached-prefix re-read + new-schema write + {} output tokens at those output rates (Tail-Injected only, when a new tool is discovered).",
+        tool_search::session::SEARCH_HOP_OUTPUT_TOKENS
     );
     let _ = writeln!(w);
     let hdr = format!(
@@ -609,32 +632,56 @@ fn print_multiturn_tables(
     );
     let _ = writeln!(w, "\x1b[2m{hdr}\x1b[0m");
     let _ = writeln!(w, "  {}", "─".repeat(142));
-    mt_row(w, dump, false);
-    mt_row(w, naive, false);
-    mt_row(w, ap, false);
-    mt_row(w, tail, true);
+    for r in reports {
+        mt_row(w, r, r.strategy == CacheStrategy::TailInjected.label());
+    }
     let _ = writeln!(w);
     let hdr2 = format!(
-        "  {:<32} {:>16} {:>16} {:>12} {:>12}",
+        "  {:<32} {:>16} {:>16} {:>12} {:>12} {:>10} {:>10} {:>12}",
         "strategy",
         "Anth $/1k sess",
         "OpenAI $/1k sess",
         "avg loaded",
-        "max loaded"
+        "max loaded",
+        "hops/sess",
+        "out tok/s",
+        "domain hops"
     );
     let _ = writeln!(w, "\x1b[2m{hdr2}\x1b[0m");
-    let _ = writeln!(w, "  {}", "─".repeat(90));
-    for (r, hi) in [(dump, false), (naive, false), (ap, false), (tail, true)] {
+    let _ = writeln!(w, "  {}", "─".repeat(128));
+    for r in reports {
+        let hi = r.strategy == CacheStrategy::TailInjected.label();
         let paint = if hi { "\x1b[32;1m" } else { "\x1b[0m" };
         let _ = writeln!(
             w,
-            "  {paint}{:<32} {:>16.4} {:>16.4} {:>12.2} {:>12}\x1b[0m",
+            "  {paint}{:<32} {:>16.4} {:>16.4} {:>12.2} {:>12} {:>10.2} {:>10.1} {:>12}\x1b[0m",
             r.strategy,
             r.usd_per_1000_sessions_anthropic(),
             r.usd_per_1000_sessions_openai(),
             r.avg_loaded_end(),
-            r.loaded_end_max
+            r.loaded_end_max,
+            r.hops_per_session(),
+            r.output_tokens_per_session(),
+            r.domain_switches
         );
+    }
+    if head.include_search_hop {
+        let _ = writeln!(w);
+        let hdr3 = format!(
+            "  {:<32} {:>16} {:>16}",
+            "strategy", "Anth out $/1k", "OpenAI out $/1k"
+        );
+        let _ = writeln!(w, "\x1b[2m{hdr3}\x1b[0m");
+        let _ = writeln!(w, "  {}", "─".repeat(68));
+        for r in reports {
+            let _ = writeln!(
+                w,
+                "  {:<32} {:>16.4} {:>16.4}",
+                r.strategy,
+                r.output_usd_per_1000_sessions_anthropic(),
+                r.output_usd_per_1000_sessions_openai()
+            );
+        }
     }
     let _ = writeln!(w);
     let _ = writeln!(
@@ -653,13 +700,42 @@ fn print_multiturn_tables(
         w,
         "         tail-injected freezes [system+meta-tool] and appends new schemas only at the turn tail."
     );
-    if tail.avg_loaded_end() > (tail.n_turns as f64 / tail.n_sessions.max(1) as f64) * 3.0 {
-        let _ = writeln!(
-            w,
-            "         trade-off: loaded_tools still accumulate (tail avg {:.1}, max {}) — wide domain hops.",
-            tail.avg_loaded_end(),
-            tail.loaded_end_max
-        );
+    let _ = writeln!(
+        w,
+        "         domain-partitioned loads the full namespace of the top retrieval hit (subagent slice); 100% prefix in-domain, header swap on a hop."
+    );
+    if let Some(tail) = reports
+        .iter()
+        .find(|r| r.strategy == CacheStrategy::TailInjected.label())
+    {
+        if tail.avg_loaded_end() > (tail.n_turns as f64 / tail.n_sessions.max(1) as f64) * 3.0 {
+            let _ = writeln!(
+                w,
+                "         trade-off: loaded_tools still accumulate (tail avg {:.1}, max {}) — wide domain hops.",
+                tail.avg_loaded_end(),
+                tail.loaded_end_max
+            );
+        }
+    }
+    if let (Some(tail), Some(cheapest)) = (
+        reports
+            .iter()
+            .find(|r| r.strategy == CacheStrategy::TailInjected.label()),
+        reports.iter().min_by(|a, b| {
+            a.usd_per_1000_sessions_anthropic()
+                .partial_cmp(&b.usd_per_1000_sessions_anthropic())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
+    ) {
+        if cheapest.strategy != tail.strategy {
+            let _ = writeln!(
+                w,
+                "         honesty: cheapest Anthropic $/1k on this run is {} ({:.4}), not Tail-Injected ({:.4}).",
+                cheapest.strategy,
+                cheapest.usd_per_1000_sessions_anthropic(),
+                tail.usd_per_1000_sessions_anthropic()
+            );
+        }
     }
 }
 
