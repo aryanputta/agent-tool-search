@@ -47,7 +47,7 @@ fn print_help() {
     eprintln!(
         "agent-tool-search — BM25F + trigram retrieval for MCP tool schemas\n\n\
          Usage:\n  \
-         agent-tool-search query [--catalog PATH] [--namespaces a,b] [--top-k N] [--json] [--] QUERY\n  \
+         agent-tool-search query [--catalog FILE|DIR] [--namespaces a,b] [--top-k N] [--json] [--] QUERY\n  \
          agent-tool-search session [--mode tail_injected|top_header|naive|domain] [--catalog PATH]\n  \
          agent-tool-search serve [--bind HOST:PORT] [--catalog PATH] [--mcp-stdio]\n  \
          agent-tool-search verify [--skip-c] [--skip-lean]\n  \

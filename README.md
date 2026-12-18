@@ -29,6 +29,24 @@ agent-tool-search query --catalog data/sample-catalog.jsonl --namespaces stripe,
 
 Legacy binary (same engine): `tool-search search --n 2000 --k 5 --query "..."`.
 
+`--catalog` accepts the JSON you already have, or a directory of `.json` / `.jsonl` files (hidden directories, `node_modules`, and `target` are skipped; files are read in sorted path order):
+
+| shape | what gets indexed |
+| --- | --- |
+| MCP `tools/list`, including `{"result":{"tools":[...]}}` | `name`, `description`, `inputSchema` properties (`required` honored) |
+| Anthropic tool array | `input_schema` or `inputSchema`, including `required` |
+| OpenAI function calling | inner `function.name` / `function.parameters` |
+| OpenAPI 3 / Swagger | one tool per operation (`operationId`, or `method` + path); first tag or path segment is the namespace; parameters and `requestBody` properties are params |
+| Any other JSON object, array, or JSONL | one item per record; namespace is the parent folder (or the file name at the catalog root); `id` / `name` / `title` / `key` is the name; remaining fields are searchable text |
+
+```bash
+agent-tool-search query --catalog ./mcp/tools.json -- "refund a duplicate card charge"
+agent-tool-search query --catalog ./openai/tools.json -- "freeze card"
+agent-tool-search query --catalog ./openapi.json -- "create refund"
+agent-tool-search query --catalog ./catalog/ --top-k 5 -- "refund policy"
+agent-tool-search serve --catalog ./catalog/ --bind 127.0.0.1:8788
+```
+
 ## MCP / HTTP Serve
 
 ```bash
@@ -536,7 +554,7 @@ Tail-Injected extra-hop output alone is **$3.32 Anth / $2.21 OpenAI per 1k sessi
 | `src/baselines.rs` | full prompt dump, linear JSON grep |
 | `src/dataset.rs` | deterministic catalog + 135 labeled queries |
 | `src/eval.rs` | R@k, MRR, NDCG@10, Completeness@10, p50/p99, concurrent QPS |
-| `src/jsonl.rs` | std-only JSONL corpus/qrel/trajectory loader |
+| `src/jsonl.rs` | std-only JSON/JSONL loader (MCP, OpenAI, Anthropic, OpenAPI, generic docs, directories) |
 | `src/session.rs` | `ToolSession` / `TailInjectedSession`, `CacheStrategy` (incl. `DomainPartitioned`), byte-LCP + extra-hop accounting |
 | `bench/demo.sh` | release build + test gate + scaling tables |
 | `bench/fetch_real_datasets.py` | BFCL Live + BFCL multi-turn + ToolRet → `bench/data/*.jsonl` |
