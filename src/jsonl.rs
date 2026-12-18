@@ -2,6 +2,7 @@
 //! Intentionally tiny — no serde — so the crate stays `std`-only.
 
 use crate::schema::{Tool, ToolParam};
+use crate::session::{TrajTurn, Trajectory};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -101,6 +102,42 @@ pub fn load_queries_jsonl(path: &Path) -> Result<Vec<LabeledJsonQuery>, String> 
         qs.push(LabeledJsonQuery { text, relevant });
     }
     Ok(qs)
+}
+
+pub fn load_trajectories_jsonl(path: &Path) -> Result<Vec<Trajectory>, String> {
+    let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (i, line) in BufReader::new(f).lines().enumerate() {
+        let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let obj = parse_object(line).map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
+        let id = obj_str(&obj, "id").unwrap_or_else(|| format!("traj-{i}"));
+        let mut turns = Vec::new();
+        if let Some((_, Val::Arr(xs))) = obj.iter().find(|(k, _)| k == "turns") {
+            for t in xs {
+                let Val::Obj(o) = t else {
+                    continue;
+                };
+                let query = obj_str(o, "query")
+                    .or_else(|| obj_str(o, "text"))
+                    .or_else(|| obj_str(o, "user"))
+                    .unwrap_or_default();
+                if query.is_empty() {
+                    continue;
+                }
+                let relevant = obj_str_list(o, "relevant");
+                turns.push(TrajTurn { query, relevant });
+            }
+        }
+        if turns.is_empty() {
+            continue;
+        }
+        out.push(Trajectory { id, turns });
+    }
+    Ok(out)
 }
 
 pub fn write_tools_jsonl(path: &Path, tools: &[Tool]) -> Result<(), String> {

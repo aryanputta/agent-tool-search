@@ -19,6 +19,7 @@ use tool_search::dataset::{canonical_count, generate_catalog, labeled_queries};
 use tool_search::eval::{eval_dump, eval_grep, eval_hybrid, Metrics};
 use tool_search::hybrid::HybridIndex;
 use tool_search::schema::Tool;
+use tool_search::session::{SessionMode, SessionOpts, ToolSession};
 
 const INDEX: &str = include_str!("../../static/index.html");
 const SIZES: [usize; 3] = [500, 2000, 5000];
@@ -37,10 +38,16 @@ struct Catalog {
     n_terms: usize,
 }
 
+struct LiveSession {
+    n: usize,
+    sess: ToolSession,
+}
+
 struct App {
     catalogs: HashMap<usize, Catalog>,
     bench: Mutex<BenchPayload>,
     test: Mutex<String>,
+    sessions: Mutex<HashMap<String, LiveSession>>,
     rustc: String,
     simd: String,
 }
@@ -91,6 +98,7 @@ fn main() {
             json: "{\"status\":\"running\"}".into(),
         }),
         test: Mutex::new("cargo test --release --lib\n(waiting)\n".into()),
+        sessions: Mutex::new(HashMap::new()),
         rustc: rustc_line(),
         simd: cpu_simd(),
     });
@@ -250,6 +258,30 @@ fn handle(mut stream: TcpStream, app: &App) -> std::io::Result<()> {
             let json = payload.json.clone();
             *app.bench.lock().unwrap() = payload;
             write_http(&mut stream, 200, "application/json", &json)
+        }
+        ("DELETE", p) if p.starts_with("/v1/sessions/") => {
+            let id = session_id_from_path(p);
+            if id.is_empty() || p.matches('/').count() != 3 {
+                write_http(
+                    &mut stream,
+                    404,
+                    "application/json",
+                    "{\"error\":\"not found\"}",
+                )
+            } else {
+                let gone = app.sessions.lock().unwrap().remove(&id).is_some();
+                write_http(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &format!("{{\"id\":{},\"deleted\":{gone}}}", json_str(&id)),
+                )
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/search") => {
+            let id = session_id_from_search_path(p);
+            let body = session_search_json(app, &id, &req.body);
+            write_http(&mut stream, 200, "application/json", &body)
         }
         _ => write_http(
             &mut stream,
@@ -567,6 +599,111 @@ fn hits_json(tools: &[Tool], hits: &[(u32, f32)]) -> String {
     s
 }
 
+fn session_id_from_path(path: &str) -> String {
+    // /v1/sessions/{id}
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn session_id_from_search_path(path: &str) -> String {
+    // /v1/sessions/{id}/search
+    let p = path.trim_end_matches('/').trim_end_matches("/search");
+    session_id_from_path(p)
+}
+
+fn session_search_json(app: &App, id: &str, body: &str) -> String {
+    let q = json_field(body, "q")
+        .or_else(|| json_field(body, "query"))
+        .unwrap_or_default();
+    if q.trim().is_empty() {
+        return "{\"error\":\"empty query\"}".into();
+    }
+    let n = json_field(body, "n")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5000);
+    let k = json_field(body, "k")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(K);
+    let min_c = json_field(body, "min_confidence").and_then(|s| s.parse().ok());
+    let allowed = json_field(body, "allowed_namespaces").map(|s| {
+        s.split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect::<Vec<_>>()
+    });
+    let Some(_) = app.catalogs.get(&n) else {
+        return format!("{{\"error\":\"unknown n\",\"allowed\":[500,2000,5000],\"got\":{n}}}");
+    };
+
+    let mut map = app.sessions.lock().unwrap();
+    let live = map.entry(id.to_string()).or_insert_with(|| LiveSession {
+        n,
+        sess: ToolSession::new(
+            id,
+            SessionOpts {
+                k,
+                min_confidence: min_c,
+                allowed_namespaces: allowed.clone(),
+                mode: SessionMode::AppendOnly,
+                ..SessionOpts::default()
+            },
+        ),
+    });
+    if live.n != n {
+        return format!(
+            "{{\"error\":\"session bound to n={}\",\"got\":{n}}}",
+            live.n
+        );
+    }
+    let c = &app.catalogs[&n];
+    let st = live.sess.search_turn(&c.tools, &c.index, q.trim());
+    let loaded: Vec<String> = st
+        .loaded
+        .iter()
+        .map(|d| c.tools[*d as usize].qualified_name())
+        .collect();
+    let appended: Vec<String> = st
+        .appended
+        .iter()
+        .map(|d| c.tools[*d as usize].qualified_name())
+        .collect();
+    format!(
+        "{{\"id\":{},\"n\":{n},\"turn\":{},\"query\":{},\"abstained\":{},\"confidence\":{:.4},\"latency_us\":{},\"appended\":{},\"loaded\":{},\"cache\":{{\"prefix_cache_hit\":{},\"cached_read_tokens\":{},\"cache_write_tokens\":{},\"uncached_input_tokens\":{},\"prompt_tokens\":{},\"tool_block_tokens\":{},\"lcp_bytes\":{},\"anthropic_usd\":{:.8},\"openai_usd\":{:.8}}}}}",
+        json_str(id),
+        st.turn_index,
+        json_str(q.trim()),
+        st.outcome.abstained,
+        st.outcome.confidence,
+        st.latency_us,
+        json_str_list(&appended),
+        json_str_list(&loaded),
+        st.cache.prefix_cache_hit,
+        st.cache.cached_read_tokens,
+        st.cache.cache_write_tokens,
+        st.cache.uncached_input_tokens,
+        st.cache.prompt_tokens,
+        st.cache.tool_block_tokens,
+        st.cache.lcp_bytes,
+        st.cache.anthropic_usd,
+        st.cache.openai_usd
+    )
+}
+
+fn json_str_list(xs: &[String]) -> String {
+    let mut s = String::from("[");
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&json_str(x));
+    }
+    s.push(']');
+    s
+}
+
 fn parse_search_body(body: &str) -> (String, usize) {
     let q = json_field(body, "q").unwrap_or_default();
     let n = json_field(body, "n")
@@ -760,7 +897,7 @@ fn write_http(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) -> s
          Content-Length: {}\r\n\
          Connection: close\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type\r\n\
          Cache-Control: no-store\r\n\
          X-Engine: tool-search-bm25f-hybrid\r\n\

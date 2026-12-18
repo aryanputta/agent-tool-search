@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download BFCL Live + ToolRet into bench/data/*.jsonl (real public files only)."""
+"""Download BFCL Live, BFCL multi-turn, and ToolRet into bench/data/*.jsonl (real public files only)."""
 from __future__ import annotations
 
 import json
@@ -169,7 +169,7 @@ def parquet_to_records(path: Path) -> list[dict]:
     try:
         import pyarrow.parquet as pq
     except ImportError:
-        os.system(f"{sys.executable} -m pip install -q pyarrow")
+        os.system(f"{sys.executable} -m pip install -q 'numpy>=2' pyarrow")
         import pyarrow.parquet as pq
     table = pq.read_table(path)
     return table.to_pylist()
@@ -329,6 +329,112 @@ def fetch_toolret(out_dir: Path) -> tuple[int, int]:
     return len(tools), len(queries)
 
 
+FUNC_DOC_NS = {
+    "gorilla_file_system.json": "GorillaFileSystem",
+    "math_api.json": "MathAPI",
+    "message_api.json": "MessageAPI",
+    "posting_api.json": "TwitterAPI",
+    "ticket_api.json": "TicketAPI",
+    "trading_bot.json": "TradingBot",
+    "travel_booking.json": "TravelAPI",
+    "vehicle_control.json": "VehicleControlAPI",
+}
+
+
+def parse_call_name(call) -> str | None:
+    if not isinstance(call, str):
+        return None
+    name = call.strip()
+    if "(" in name:
+        name = name.split("(", 1)[0]
+    name = name.strip()
+    return name or None
+
+
+def fetch_bfcl_multiturn(out_dir: Path) -> tuple[int, int]:
+    """Download BFCL v3 multi-turn base + func docs + possible_answer (real files)."""
+    tools: dict[str, dict] = {}
+    for fname, ns in FUNC_DOC_NS.items():
+        url = (
+            f"{HF}/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard/resolve/main/"
+            f"multi_turn_func_doc/{fname}"
+        )
+        blob = get(url)
+        for row in jsonl_load(blob):
+            rec = flatten_fn(row)
+            rec["namespace"] = ns
+            rec["name"] = rec["name"]
+            rec["id"] = f"{ns}.{rec['name']}"
+            rec["tags"] = [ns]
+            tools[rec["id"]] = rec
+
+    ans_url = (
+        f"{HF}/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard/resolve/main/"
+        f"possible_answer/BFCL_v3_multi_turn_base.json"
+    )
+    answers = {}
+    for row in jsonl_load(get(ans_url)):
+        answers[row.get("id")] = row
+
+    src_url = (
+        f"{HF}/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard/resolve/main/"
+        f"BFCL_v3_multi_turn_base.json"
+    )
+    trajs = []
+    for row in jsonl_load(get(src_url)):
+        rid = row.get("id")
+        involved = row.get("involved_classes") or []
+        questions = row.get("question") or []
+        gt = (answers.get(rid) or {}).get("ground_truth") or []
+        turns = []
+        for i, turn in enumerate(questions):
+            q = user_text(turn)
+            if not q:
+                continue
+            gold_calls = []
+            if isinstance(gt, list) and i < len(gt):
+                cell = gt[i]
+                if isinstance(cell, list):
+                    gold_calls = [parse_call_name(c) for c in cell]
+                elif isinstance(cell, str):
+                    gold_calls = [parse_call_name(cell)]
+            gold_calls = [c for c in gold_calls if c]
+            relevant = []
+            for fn in gold_calls:
+                qualified = None
+                for cls in involved:
+                    cand = f"{cls}.{fn}"
+                    if cand in tools:
+                        qualified = cand
+                        break
+                if qualified is None:
+                    hits = [tid for tid in tools if tid.endswith("." + fn)]
+                    if len(hits) == 1:
+                        qualified = hits[0]
+                if qualified:
+                    relevant.append(qualified)
+                else:
+                    relevant.append(fn)
+            turns.append({"query": q, "relevant": relevant})
+        if turns:
+            trajs.append({"id": rid, "turns": turns, "involved_classes": involved})
+
+    tpath = out_dir / "bfcl_multiturn.tools.jsonl"
+    qpath = out_dir / "bfcl_multiturn.trajectories.jsonl"
+    with tpath.open("w") as w:
+        for rec in tools.values():
+            w.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with qpath.open("w") as w:
+        for rec in trajs:
+            w.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    n_turns = sum(len(t["turns"]) for t in trajs)
+    print(
+        f"  BFCL multi-turn base: {len(tools)} tools, {len(trajs)} trajectories, {n_turns} turns -> {tpath.name}",
+        flush=True,
+    )
+    return len(tools), len(trajs)
+
+
 def main() -> int:
     DATA.mkdir(parents=True, exist_ok=True)
     print("fetching real public datasets into", DATA)
@@ -339,13 +445,18 @@ def main() -> int:
         errors.append(f"BFCL: {e}")
         print("BFCL FAILED:", e, file=sys.stderr)
     try:
+        fetch_bfcl_multiturn(DATA)
+    except Exception as e:
+        errors.append(f"BFCL multi-turn: {e}")
+        print("BFCL multi-turn FAILED:", e, file=sys.stderr)
+    try:
         fetch_toolret(DATA)
     except Exception as e:
         errors.append(f"ToolRet: {e}")
         print("ToolRet FAILED:", e, file=sys.stderr)
     if errors:
         print("errors:", "; ".join(errors))
-        return 1 if len(errors) == 2 else 0
+        return 1 if len(errors) == len(["BFCL", "BFCL multi-turn", "ToolRet"]) else 0
     return 0
 
 
