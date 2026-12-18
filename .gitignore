@@ -10,3 +10,11 @@ bench/data/
 *.swp
 *.swo
 bench/*.pyc
+proofs/.lake
+c/*.o
+c/src/*.o
+c/ats-c
+c/libagent_tool_search.a
+c/libagent_tool_search.so
+c/libagent_tool_search.dylib
+c/tests/test_invariants

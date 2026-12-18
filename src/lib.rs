@@ -5,6 +5,7 @@
 
 pub mod baselines;
 pub mod bm25;
+pub mod core_spec;
 pub mod dataset;
 pub mod eval;
 pub mod hybrid;

@@ -103,6 +103,9 @@ pub enum CacheStrategy {
     AppendOnly,
     /// Freeze `[system + meta-tool]` and inject new schemas only at the tail.
     TailInjected,
+    /// Domain-scoped subagent: keep the header while the top-hit namespace is
+    /// stable; a domain hop rewrites the tool block (honest cache bust).
+    DomainSubagent,
 }
 
 /// Back-compat alias.
@@ -115,6 +118,7 @@ impl CacheStrategy {
             Self::NaivePerTurn => "naive_per_turn",
             Self::AppendOnly => "append_only",
             Self::TailInjected => "tail_injected",
+            Self::DomainSubagent => "domain_subagent",
         }
     }
 
@@ -124,6 +128,7 @@ impl CacheStrategy {
             "naive" | "naive_per_turn" | "per_turn" => Some(Self::NaivePerTurn),
             "append" | "append_only" | "top_header" => Some(Self::AppendOnly),
             "tail" | "tail_injected" | "deferred" => Some(Self::TailInjected),
+            "domain" | "domain_subagent" | "subagent" => Some(Self::DomainSubagent),
             _ => None,
         }
     }
@@ -134,6 +139,7 @@ impl CacheStrategy {
             Self::NaivePerTurn => "Naive Per-Turn Search",
             Self::AppendOnly => "Top-Header Append-Only",
             Self::TailInjected => "Tail-Injected Deferred",
+            Self::DomainSubagent => "Domain Subagent",
         }
     }
 }
@@ -205,6 +211,7 @@ pub struct ToolSession {
     loaded_set: HashSet<u32>,
     last_prompt: String,
     last_tool_block: String,
+    last_domain: Option<String>,
     turns_completed: u32,
     turns_since_compact: u32,
     opts: SessionOpts,
@@ -221,6 +228,7 @@ impl ToolSession {
             loaded_set: HashSet::new(),
             last_prompt: String::new(),
             last_tool_block: String::new(),
+            last_domain: None,
             turns_completed: 0,
             turns_since_compact: 0,
             opts,
@@ -472,6 +480,33 @@ impl ToolSession {
                             self.loaded_set.insert(h.doc);
                             appended.push(h.doc);
                         }
+                    }
+                }
+            }
+            CacheStrategy::DomainSubagent => {
+                if !outcome.abstained {
+                    if let Some(top) = outcome.hits.first() {
+                        let domain = tools
+                            .get(top.doc as usize)
+                            .map(|t| t.namespace.clone())
+                            .unwrap_or_default();
+                        if self.last_domain.as_ref() != Some(&domain) {
+                            self.loaded.clear();
+                            self.loaded_set.clear();
+                            self.last_domain = Some(domain.clone());
+                        }
+                        let ids: Vec<u32> = outcome
+                            .hits
+                            .iter()
+                            .filter(|h| {
+                                tools
+                                    .get(h.doc as usize)
+                                    .map(|t| t.namespace == domain)
+                                    .unwrap_or(false)
+                            })
+                            .map(|h| h.doc)
+                            .collect();
+                        appended = self.append_new(tools, &ids);
                     }
                 }
             }

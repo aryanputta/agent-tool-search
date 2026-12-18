@@ -1,10 +1,105 @@
-# tool-search
+# tool-search / agent-tool-search
 
 Sub-millisecond Rust retrieval over MCP / OpenAPI **tool schemas**, so an agent loads a handful of tools per turn instead of stuffing thousands of JSON schemas into the prompt — and so **multi-turn sessions keep the LLM prompt cache**.
 
 `std` only. No embeddings service, no GPU. BM25F + inverted trigrams + int8 hashed-vector rerank, with RBAC namespace masks and calibrated abstention.
 
-## Quickstart (≈60 seconds)
+Also in this repo: Lean 4 proofs of the KV-prefix and scoring invariants (`proofs/`), a zero-dependency C11 library (`c/`), and an installable `agent-tool-search` CLI (`query`, `session`, `serve`, `verify`, `bench`).
+
+## Install
+
+```bash
+git clone https://github.com/aryanputta/agent-tool-search
+cd agent-tool-search
+./install.sh                          # cargo install --path .
+# or:
+cargo install --path .
+# or:
+cargo install --git https://github.com/aryanputta/agent-tool-search
+```
+
+Root `Makefile`: `make build`, `make test`, `make test-c`, `make prove`, `make verify`, `make bench`, `make install`, `make install-c`.
+
+## Query
+
+```bash
+agent-tool-search query "refund a duplicate card charge"
+agent-tool-search query --catalog data/sample-catalog.jsonl --namespaces stripe,github --top-k 5 --json -- "open a pr"
+```
+
+Legacy binary (same engine): `tool-search search --n 2000 --k 5 --query "..."`.
+
+## MCP / HTTP Serve
+
+```bash
+agent-tool-search serve --bind 127.0.0.1:8788
+# POST /v1/search          {"query":"...","top_k":5,"namespaces":["github"]}
+# POST /v1/sessions/{id}/search
+# GET  /health
+
+# JSON-RPC 2.0 MCP stdio (exposes tool_search)
+agent-tool-search serve --mcp-stdio --catalog data/sample-catalog.jsonl
+```
+
+Playground (existing): `cargo run --release --bin tool-search-server` (`BIND=0.0.0.0:8787`).
+
+## Built-in Benchmark
+
+No dataset download required:
+
+```bash
+agent-tool-search bench --quick
+agent-tool-search bench --tools 128 --turns 8 --dialogue-tokens 80 --include-search-hop
+agent-tool-search bench --tools 1000 --catalog bench/data/bfcl_live.tools.jsonl   # if present
+```
+
+Reports query p50/p95/p99 µs and QPS, plus multi-turn prefix-hit% and Anthropic/OpenAI $/1k-sessions for Naive, TopHeader, DomainSubagent, and TailInjected. `--dialogue-tokens 0` is the short-chat regime where search-hop overhead can make TailInjected more expensive than Naive; non-zero dialogue is the regime where TailInjected dominates. If `c/ats-c` is built, `make bench` also prints C11 latency beside Rust.
+
+Production-realism tables below are still reproduced with `./bench/demo.sh` and `./bench/run_multiturn_benchmark.sh`.
+
+## C11 Library
+
+Zero external dependencies. `c/include/agent_tool_search.h`, static + shared libs, `ats-c` CLI.
+
+```bash
+make -C c CC=gcc          # libagent_tool_search.a/.so and ats-c
+make test-c               # ASan+UBSan invariant tests
+make install-c            # PREFIX=/usr/local
+ats-c query --query "refund a charge"
+pkg-config --cflags --libs agent_tool_search
+```
+
+## Formal Verification (`proofs/`)
+
+Lean 4 (elan toolchain `leanprover/lean4:v4.15.0`), **Init only** — no Mathlib. `lake build` is fast.
+
+```bash
+cd proofs && lake build && lake exe verify-spec ../spec/diff_vectors.txt
+# or: make prove
+```
+
+| Theorem | File | Claim |
+| --- | --- | --- |
+| `TailInjectedDeferred` | `PrefixCache.lean` | Previous prompt is a `List.IsPrefix` of the next (`prev ++ suffix`) |
+| `TailInjectedDeferred_strict` | | Strict prefix when prior and suffix are non-empty |
+| `scanTail_chain` | | Every consecutive pair in a tail-injected session is a prefix |
+| `TopHeaderAppend` | | Inserting a schema *before* dialogue breaks `IsPrefix` when heads differ |
+| `NaiveActiveSet` | | Replacing the tool-header head token breaks `IsPrefix` |
+| `termScore_nonneg` | `Scoring.lean` | BM25F term score ≥ 0 for Nat TF/IDF and `norm > 0` |
+| `termScore_mono_tf` | | Higher `tf` never decreases the rational score |
+| `termScore_strict_tf` | | Strict increase when `idf > 0` |
+| `abstain_empty` / `abstain_below_threshold` | | Empty matches or all scores `< θ` retrieve `[]` |
+| `canonical_rank_unique` / `ranking_total_order` | | Score desc, `tool_id` asc is a function (unique ranking) |
+| `rbac_sound` | `Rbac.lean` | Every returned tool has `ns ∈ allow` |
+| `tail_cheaper_iff` | `Cost.lean` | Exact doubled-cost comparison Tail vs Naive |
+| `zeroDialogue_searchHop_naive_wins` | | 2-turn, `D=0`, `S ≥ H` ⇒ Naive cheaper |
+| `dialogue_tail_wins` | | `n=3`, `S=H`, `5H < 12D` ⇒ Tail cheaper |
+
+Re-check axioms: `lake build` elaborates `AgentToolSearch/Axioms.lean` (`#print axioms` on every main theorem). There are **no `sorry` / `admit` / custom axioms**. Some theorems depend only on Lean’s built-in `propext` / `Quot.sound`.
+
+`spec/diff_vectors.txt` is the shared checker language for Lean `verify-spec`, `ats-c spec`, and Rust `core_spec` (`agent-tool-search verify`).
+
+## Quickstart (library / legacy CLI)
 
 ```bash
 git clone https://github.com/aryanputta/agent-tool-search
@@ -302,6 +397,12 @@ Four strategies, **exact byte-level LCP**, same **200 trajectories / 745 turns**
 
 | path | role |
 | --- | --- |
+| `src/bin/agent_tool_search.rs` | Installable CLI: query / session / serve / verify / bench |
+| `src/core_spec.rs` | Integer spec shared with Lean 4 and C11 |
+| `proofs/` | Lean 4 Lake project (KV prefix, BM25F, RBAC, cost) |
+| `c/` | Zero-dep C11 library + `ats-c` + ASan tests |
+| `spec/diff_vectors.txt` | Differential vectors (Rust ↔ C ↔ Lean) |
+| `data/sample-catalog.jsonl` | Bundled catalog for `query` |
 | `src/schema.rs` | MCP-style tool + JSON dump + token estimate (`ceil(chars/4)`) |
 | `src/tokenize.rs` | identifier split, stem, abbrev expand, consonant fold, char trigrams |
 | `src/bm25.rs` | BM25F postings, inverted build, prefix expansion, WAND, RBAC mask |

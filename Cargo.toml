@@ -5,6 +5,8 @@ edition = "2021"
 description = "Inverted-index + hybrid retrieval for lazy-loading agent tool schemas"
 license = "MIT"
 publish = false
+readme = "README.md"
+repository = "https://github.com/aryanputta/agent-tool-search"
 
 [profile.release]
 lto = "thin"
@@ -14,6 +16,10 @@ panic = "abort"
 
 [profile.bench]
 inherits = "release"
+
+[[bin]]
+name = "agent-tool-search"
+path = "src/bin/agent_tool_search.rs"
 
 [[bin]]
 name = "tool-search"

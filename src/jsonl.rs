@@ -23,55 +23,80 @@ pub fn load_tools_jsonl(path: &Path) -> Result<Vec<Tool>, String> {
             continue;
         }
         let obj = parse_object(line).map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
-        let id = tools.len() as u32;
-        let external_id = obj_str(&obj, "id").unwrap_or_default();
-        let mut namespace = obj_str(&obj, "namespace").unwrap_or_default();
-        let mut name = obj_str(&obj, "name").unwrap_or_default();
-        if name.is_empty() {
-            name = external_id.clone();
-        }
-        if namespace.is_empty() {
-            if let Some((ns, rest)) = name.split_once('.') {
-                if !rest.is_empty() {
-                    namespace = ns.to_string();
-                    name = rest.to_string();
-                }
-            }
-        }
-        if namespace.is_empty() {
-            namespace = "tool".into();
-        }
-        let description = obj_str(&obj, "description").unwrap_or_else(|| {
-            obj_str(&obj, "documentation")
-                .or_else(|| obj_str(&obj, "doc"))
-                .unwrap_or_default()
-        });
-        let tags = obj_str_list(&obj, "tags");
-        let params = obj_params(&obj);
-        let mut t = Tool {
-            id,
-            namespace,
-            name,
-            description,
-            params,
-            tags,
-            schema_tokens: 0,
-            key: if external_id.is_empty() {
-                String::new()
-            } else {
-                external_id
-            },
-        };
-        if t.name.is_empty() {
-            t.name = format!("tool_{id}");
-        }
-        t.finalize_tokens();
-        if t.key.is_empty() {
-            t.key = t.qualified_name();
-        }
-        tools.push(t);
+        tools.push(tool_from_obj(tools.len() as u32, &obj));
     }
     Ok(tools)
+}
+
+fn tool_from_obj(id: u32, obj: &[(String, Json)]) -> Tool {
+    let external_id = obj_str(obj, "id").unwrap_or_default();
+    let mut namespace = obj_str(obj, "namespace").unwrap_or_default();
+    let mut name = obj_str(obj, "name").unwrap_or_default();
+    if name.is_empty() {
+        name = external_id.clone();
+    }
+    if namespace.is_empty() {
+        if let Some((ns, rest)) = name.split_once('.') {
+            if !rest.is_empty() {
+                namespace = ns.to_string();
+                name = rest.to_string();
+            }
+        }
+    }
+    if namespace.is_empty() {
+        namespace = "tool".into();
+    }
+    let description = obj_str(obj, "description").unwrap_or_else(|| {
+        obj_str(obj, "documentation")
+            .or_else(|| obj_str(obj, "doc"))
+            .unwrap_or_default()
+    });
+    let tags = obj_str_list(obj, "tags");
+    let params = obj_params(obj);
+    let mut t = Tool {
+        id,
+        namespace,
+        name,
+        description,
+        params,
+        tags,
+        schema_tokens: 0,
+        key: if external_id.is_empty() {
+            String::new()
+        } else {
+            external_id
+        },
+    };
+    if t.name.is_empty() {
+        t.name = format!("tool_{id}");
+    }
+    t.finalize_tokens();
+    if t.key.is_empty() {
+        t.key = t.qualified_name();
+    }
+    t
+}
+
+/// Load a catalog from JSONL **or** a JSON array of tool objects.
+pub fn load_tools_path(path: &Path) -> Result<Vec<Tool>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let t = text.trim();
+    if t.starts_with('[') {
+        match parse_json(t)? {
+            Json::Arr(xs) => {
+                let mut tools = Vec::new();
+                for x in xs {
+                    if let Json::Obj(obj) = x {
+                        tools.push(tool_from_obj(tools.len() as u32, &obj));
+                    }
+                }
+                Ok(tools)
+            }
+            _ => Err("expected JSON array of tools".into()),
+        }
+    } else {
+        load_tools_jsonl(path)
+    }
 }
 
 pub fn load_queries_jsonl(path: &Path) -> Result<Vec<LabeledJsonQuery>, String> {
@@ -116,9 +141,9 @@ pub fn load_trajectories_jsonl(path: &Path) -> Result<Vec<Trajectory>, String> {
         let obj = parse_object(line).map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
         let id = obj_str(&obj, "id").unwrap_or_else(|| format!("traj-{i}"));
         let mut turns = Vec::new();
-        if let Some((_, Val::Arr(xs))) = obj.iter().find(|(k, _)| k == "turns") {
+        if let Some((_, Json::Arr(xs))) = obj.iter().find(|(k, _)| k == "turns") {
             for t in xs {
-                let Val::Obj(o) = t else {
+                let Json::Obj(o) = t else {
                     continue;
                 };
                 let query = obj_str(o, "query")
@@ -200,45 +225,45 @@ pub fn write_queries_jsonl(path: &Path, qs: &[LabeledJsonQuery]) -> Result<(), S
 }
 
 #[derive(Clone, Debug)]
-enum Val {
+pub enum Json {
     Null,
     Bool(bool),
     Num(f64),
     Str(String),
-    Arr(Vec<Val>),
-    Obj(Vec<(String, Val)>),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
 }
 
-fn obj_str(obj: &[(String, Val)], key: &str) -> Option<String> {
+pub fn obj_str(obj: &[(String, Json)], key: &str) -> Option<String> {
     obj.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
-        Val::Str(s) => Some(s.clone()),
-        Val::Num(n) => Some(n.to_string()),
+        Json::Str(s) => Some(s.clone()),
+        Json::Num(n) => Some(n.to_string()),
         _ => None,
     })
 }
 
-fn obj_str_list(obj: &[(String, Val)], key: &str) -> Vec<String> {
+pub fn obj_str_list(obj: &[(String, Json)], key: &str) -> Vec<String> {
     let Some((_, v)) = obj.iter().find(|(k, _)| k == key) else {
         return Vec::new();
     };
     match v {
-        Val::Arr(xs) => xs
+        Json::Arr(xs) => xs
             .iter()
             .filter_map(|x| match x {
-                Val::Str(s) => Some(s.clone()),
-                Val::Obj(o) => obj_str(o, "id").or_else(|| obj_str(o, "name")),
+                Json::Str(s) => Some(s.clone()),
+                Json::Obj(o) => obj_str(o, "id").or_else(|| obj_str(o, "name")),
                 _ => None,
             })
             .collect(),
-        Val::Str(s) => {
+        Json::Str(s) => {
             let t = s.trim();
             if t.starts_with('[') {
-                if let Ok(Val::Arr(xs)) = parse_value(t) {
+                if let Ok(Json::Arr(xs)) = parse_json(t) {
                     return xs
                         .iter()
                         .filter_map(|x| match x {
-                            Val::Str(s) => Some(s.clone()),
-                            Val::Obj(o) => obj_str(o, "id"),
+                            Json::Str(s) => Some(s.clone()),
+                            Json::Obj(o) => obj_str(o, "id"),
                             _ => None,
                         })
                         .collect();
@@ -250,7 +275,7 @@ fn obj_str_list(obj: &[(String, Val)], key: &str) -> Vec<String> {
     }
 }
 
-fn obj_params(obj: &[(String, Val)]) -> Vec<ToolParam> {
+fn obj_params(obj: &[(String, Json)]) -> Vec<ToolParam> {
     let v = obj
         .iter()
         .find(|(k, _)| k == "params" || k == "parameters")
@@ -259,10 +284,10 @@ fn obj_params(obj: &[(String, Val)]) -> Vec<ToolParam> {
         return Vec::new();
     };
     match v {
-        Val::Arr(xs) => xs
+        Json::Arr(xs) => xs
             .iter()
             .filter_map(|x| match x {
-                Val::Obj(o) => Some(ToolParam {
+                Json::Obj(o) => Some(ToolParam {
                     name: obj_str(o, "name").unwrap_or_default(),
                     ty: obj_str(o, "type")
                         .or_else(|| obj_str(o, "ty"))
@@ -270,10 +295,10 @@ fn obj_params(obj: &[(String, Val)]) -> Vec<ToolParam> {
                     description: obj_str(o, "description").unwrap_or_default(),
                     required: matches!(
                         o.iter().find(|(k, _)| k == "required").map(|(_, v)| v),
-                        Some(Val::Bool(true))
+                        Some(Json::Bool(true))
                     ),
                 }),
-                Val::Str(s) => Some(ToolParam {
+                Json::Str(s) => Some(ToolParam {
                     name: s.clone(),
                     ty: "string".into(),
                     description: String::new(),
@@ -282,13 +307,13 @@ fn obj_params(obj: &[(String, Val)]) -> Vec<ToolParam> {
                 _ => None,
             })
             .collect(),
-        Val::Obj(props) => {
+        Json::Obj(props) => {
             // OpenAPI-ish { "properties": { "foo": { "type": "...", "description": "..." } } }
             let inner = props
                 .iter()
                 .find(|(k, _)| k == "properties")
                 .and_then(|(_, v)| match v {
-                    Val::Obj(o) => Some(o.as_slice()),
+                    Json::Obj(o) => Some(o.as_slice()),
                     _ => None,
                 })
                 .unwrap_or(props.as_slice());
@@ -296,11 +321,11 @@ fn obj_params(obj: &[(String, Val)]) -> Vec<ToolParam> {
                 .iter()
                 .map(|(k, v)| {
                     let (ty, desc) = match v {
-                        Val::Obj(o) => (
+                        Json::Obj(o) => (
                             obj_str(o, "type").unwrap_or_else(|| "string".into()),
                             obj_str(o, "description").unwrap_or_default(),
                         ),
-                        Val::Str(s) => ("string".into(), s.clone()),
+                        Json::Str(s) => ("string".into(), s.clone()),
                         _ => ("string".into(), String::new()),
                     };
                     ToolParam {
@@ -316,14 +341,14 @@ fn obj_params(obj: &[(String, Val)]) -> Vec<ToolParam> {
     }
 }
 
-fn parse_object(s: &str) -> Result<Vec<(String, Val)>, String> {
-    match parse_value(s)? {
-        Val::Obj(o) => Ok(o),
+fn parse_object(s: &str) -> Result<Vec<(String, Json)>, String> {
+    match parse_json(s)? {
+        Json::Obj(o) => Ok(o),
         _ => Err("expected JSON object".into()),
     }
 }
 
-fn parse_value(s: &str) -> Result<Val, String> {
+pub fn parse_json(s: &str) -> Result<Json, String> {
     let mut p = Parser {
         b: s.as_bytes(),
         i: 0,
@@ -347,23 +372,23 @@ impl Parser<'_> {
     fn peek(&self) -> Option<u8> {
         self.b.get(self.i).copied()
     }
-    fn parse_val(&mut self) -> Result<Val, String> {
+    fn parse_val(&mut self) -> Result<Json, String> {
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_obj(),
             Some(b'[') => self.parse_arr(),
-            Some(b'"') => Ok(Val::Str(self.parse_str()?)),
+            Some(b'"') => Ok(Json::Str(self.parse_str()?)),
             Some(b't') => {
                 self.eat_lit(b"true")?;
-                Ok(Val::Bool(true))
+                Ok(Json::Bool(true))
             }
             Some(b'f') => {
                 self.eat_lit(b"false")?;
-                Ok(Val::Bool(false))
+                Ok(Json::Bool(false))
             }
             Some(b'n') => {
                 self.eat_lit(b"null")?;
-                Ok(Val::Null)
+                Ok(Json::Null)
             }
             Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_num(),
             _ => Err("invalid JSON value".into()),
@@ -376,7 +401,7 @@ impl Parser<'_> {
         self.i += lit.len();
         Ok(())
     }
-    fn parse_obj(&mut self) -> Result<Val, String> {
+    fn parse_obj(&mut self) -> Result<Json, String> {
         self.i += 1;
         let mut out = Vec::new();
         loop {
@@ -405,9 +430,9 @@ impl Parser<'_> {
             let v = self.parse_val()?;
             out.push((k, v));
         }
-        Ok(Val::Obj(out))
+        Ok(Json::Obj(out))
     }
-    fn parse_arr(&mut self) -> Result<Val, String> {
+    fn parse_arr(&mut self) -> Result<Json, String> {
         self.i += 1;
         let mut out = Vec::new();
         loop {
@@ -429,7 +454,7 @@ impl Parser<'_> {
             }
             out.push(self.parse_val()?);
         }
-        Ok(Val::Arr(out))
+        Ok(Json::Arr(out))
     }
     fn parse_str(&mut self) -> Result<String, String> {
         self.skip_ws();
@@ -471,7 +496,7 @@ impl Parser<'_> {
         }
         Err("unterminated string".into())
     }
-    fn parse_num(&mut self) -> Result<Val, String> {
+    fn parse_num(&mut self) -> Result<Json, String> {
         let start = self.i;
         if self.peek() == Some(b'-') {
             self.i += 1;
@@ -487,7 +512,38 @@ impl Parser<'_> {
         }
         let s = std::str::from_utf8(&self.b[start..self.i]).unwrap_or("0");
         let n = s.parse::<f64>().unwrap_or(0.0);
-        Ok(Val::Num(n))
+        Ok(Json::Num(n))
+    }
+}
+
+impl Json {
+    pub fn as_object(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(o) => Some(o),
+            _ => None,
+        }
+    }
+    pub fn get(&self, k: &str) -> Option<&Json> {
+        self.as_object()?
+            .iter()
+            .find(|(x, _)| x == k)
+            .map(|(_, v)| v)
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            Json::Str(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
+    pub fn as_u64(&self) -> Option<u64> {
+        self.as_f64().map(|n| n as u64)
     }
 }
 
