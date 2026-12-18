@@ -10,4 +10,4 @@ echo
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
 cargo build --release --quiet
 
-exec ./target/release/tool-search bench "$@"
+exec ./target/release/tool-search bench --threads 4 "$@"

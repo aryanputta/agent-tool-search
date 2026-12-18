@@ -67,6 +67,8 @@ fn term_score(idf: f32, tf_q: u16, norm: f32) -> f32 {
 pub struct Bm25Index {
     pub n_docs: u32,
     term_ids: HashMap<String, u32>,
+    /// Sorted vocabulary for prefix expansion of shorthand (`dup` → `duplicate`).
+    sorted_terms: Vec<String>,
     postings: Vec<PostingList>,
     idf: Vec<f32>,
     /// k1 * (1 - b + b * dl / avgdl) per document.
@@ -136,21 +138,30 @@ impl Bm25Index {
         let mut postings = Vec::with_capacity(terms.len());
         let mut idf = Vec::with_capacity(terms.len());
 
+        let mut builders: Vec<(Vec<u32>, Vec<u16>)> = (0..terms.len())
+            .map(|_| (Vec::new(), Vec::new()))
+            .collect();
         for (tid, term) in terms.iter().enumerate() {
             term_ids.insert(term.clone(), tid as u32);
             let dfi = *df.get(term).unwrap() as f32;
             // Lucene-style IDF, always positive.
             let idf_t = ((n_docs as f32 - dfi + 0.5) / (dfi + 0.5) + 1.0).ln();
             idf.push(idf_t.max(1e-6));
-
-            let mut docs = Vec::new();
-            let mut tfs = Vec::new();
-            for (doc, map) in per_doc.iter().enumerate() {
-                if let Some(&tf) = map.get(term) {
-                    docs.push(doc as u32);
-                    tfs.push(tf);
-                }
+        }
+        // Invert from documents — O(postings), not O(|V| · N). The old
+        // nested scan was the 19s build at N=20k (unique filler hex terms).
+        for (doc, map) in per_doc.iter().enumerate() {
+            for (term, tf) in map {
+                let tid = *term_ids.get(term).unwrap() as usize;
+                builders[tid].0.push(doc as u32);
+                builders[tid].1.push(*tf);
             }
+        }
+        for (tid, (mut docs, mut tfs)) in builders.into_iter().enumerate() {
+            let mut order: Vec<usize> = (0..docs.len()).collect();
+            order.sort_unstable_by_key(|&i| docs[i]);
+            docs = order.iter().map(|&i| docs[i]).collect();
+            tfs = order.iter().map(|&i| tfs[i]).collect();
             let mut pl = PostingList {
                 docs,
                 tfs,
@@ -165,6 +176,7 @@ impl Bm25Index {
         Self {
             n_docs,
             term_ids,
+            sorted_terms: terms,
             postings,
             idf,
             norms,
@@ -195,23 +207,110 @@ impl Bm25Index {
 
     fn query_terms(&self, query: &str) -> Vec<(usize, f32)> {
         let toks = tokenize_query(query);
-        let mut tf: HashMap<usize, u32> = HashMap::new();
-        for t in toks {
-            if let Some(&id) = self.term_ids.get(&t) {
-                *tf.entry(id as usize).or_insert(0) += 1;
+        let mut tf: HashMap<usize, f32> = HashMap::new();
+        for t in &toks {
+            if let Some(&id) = self.term_ids.get(t) {
+                *tf.entry(id as usize).or_insert(0.0) += 1.0;
+            }
+            // Prefix / reverse-prefix expansion so shorthand (`dup`, `chrg`)
+            // can hit `duplicate` / `charge` without a query-specific rule.
+            for (id, w) in self.prefix_expansions(t) {
+                *tf.entry(id).or_insert(0.0) += w;
             }
         }
         let mut v: Vec<(usize, f32)> = tf
             .into_iter()
-            .map(|(id, qtf)| (id, self.idf[id] * qtf as f32))
+            .map(|(id, qtf)| (id, self.idf[id] * qtf))
             .collect();
         // High-IDF first — better WAND pivots.
         v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
         v
     }
 
+    /// Map a query token onto vocabulary terms that share a prefix.
+    /// Exact hits are handled separately; expansions are down-weighted.
+    fn prefix_expansions(&self, tok: &str) -> Vec<(usize, f32)> {
+        if tok.len() < 3 || tok.len() > 10 || self.sorted_terms.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let i = self
+            .sorted_terms
+            .partition_point(|t| t.as_str() < tok);
+        let mut n = 0usize;
+        for term in &self.sorted_terms[i..] {
+            if !term.starts_with(tok) {
+                break;
+            }
+            if term.as_str() == tok {
+                continue;
+            }
+            // Avoid exploding `get` → get_*, github, ...: require the vocab
+            // term to be a plausible completion (not wildly longer).
+            if term.len() > tok.len() + 10 {
+                continue;
+            }
+            if let Some(&id) = self.term_ids.get(term) {
+                let extra = (term.len() - tok.len()) as f32;
+                let w = (0.72 / (1.0 + 0.18 * extra)).clamp(0.22, 0.72);
+                out.push((id as usize, w));
+            }
+            n += 1;
+            if n >= 12 {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn term_in_doc(&self, term: &str, doc: u32) -> bool {
+        if let Some(&id) = self.term_ids.get(term) {
+            if posting_has(&self.postings[id as usize], doc) {
+                return true;
+            }
+        }
+        for (id, _) in self.prefix_expansions(term) {
+            if posting_has(&self.postings[id], doc) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Exhaustive DAAT scoring (test oracle + tiny catalogs).
     pub fn score_exhaustive(&self, query: &str, k: usize) -> Vec<(u32, f32)> {
+        self.score_exhaustive_filtered(query, k, None)
+    }
+
+    /// Block-Max WAND top-k. Falls back to exhaustive when the query has
+    /// fewer than two posting lists (WAND has nothing to skip).
+    pub fn search(&self, query: &str, k: usize) -> Vec<(u32, f32)> {
+        self.search_filtered(query, k, None)
+    }
+
+    /// Same as [`search`], with an optional RBAC allow-mask (true = visible).
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        k: usize,
+        allowed: Option<&[bool]>,
+    ) -> Vec<(u32, f32)> {
+        let q = self.query_terms(query);
+        if q.is_empty() || k == 0 {
+            return Vec::new();
+        }
+        if q.len() == 1 || self.n_docs <= 64 {
+            return self.score_exhaustive_filtered(query, k, allowed);
+        }
+        self.block_max_wand(&q, k, allowed)
+    }
+
+    fn score_exhaustive_filtered(
+        &self,
+        query: &str,
+        k: usize,
+        allowed: Option<&[bool]>,
+    ) -> Vec<(u32, f32)> {
         let terms = self.query_terms(query);
         if terms.is_empty() || k == 0 {
             return Vec::new();
@@ -222,26 +321,21 @@ impl Bm25Index {
             let idf = self.idf[*tid];
             for i in 0..pl.docs.len() {
                 let d = pl.docs[i] as usize;
+                if !doc_allowed(allowed, d) {
+                    continue;
+                }
                 scores[d] += term_score(idf, pl.tfs[i], self.norms[d]);
             }
         }
         topk_from_scores(&scores, k)
     }
 
-    /// Block-Max WAND top-k. Falls back to exhaustive when the query has
-    /// fewer than two posting lists (WAND has nothing to skip).
-    pub fn search(&self, query: &str, k: usize) -> Vec<(u32, f32)> {
-        let q = self.query_terms(query);
-        if q.is_empty() || k == 0 {
-            return Vec::new();
-        }
-        if q.len() == 1 || self.n_docs <= 64 {
-            return self.score_exhaustive(query, k);
-        }
-        self.block_max_wand(&q, k)
-    }
-
-    fn block_max_wand(&self, q: &[(usize, f32)], k: usize) -> Vec<(u32, f32)> {
+    fn block_max_wand(
+        &self,
+        q: &[(usize, f32)],
+        k: usize,
+        allowed: Option<&[bool]>,
+    ) -> Vec<(u32, f32)> {
         let m = q.len();
         let mut cursors: Vec<Cursor> = (0..m).map(|i| Cursor { term: i, pos: 0 }).collect();
         // Min-heap of (score, doc) via inverted float bits: we store negatives in a max-heap.
@@ -308,7 +402,9 @@ impl Bm25Index {
                         c.pos += 1;
                     }
                 }
-                push_heap(&mut heap, k, pivot_doc, score, &mut threshold);
+                if doc_allowed(allowed, pivot_doc as usize) {
+                    push_heap(&mut heap, k, pivot_doc, score, &mut threshold);
+                }
             } else {
                 // Skip first cursor toward pivot.
                 let c0 = &mut cursors[0];
@@ -324,6 +420,18 @@ impl Bm25Index {
         });
         heap
     }
+}
+
+#[inline]
+fn doc_allowed(allowed: Option<&[bool]>, doc: usize) -> bool {
+    match allowed {
+        Some(mask) => mask.get(doc).copied().unwrap_or(false),
+        None => true,
+    }
+}
+
+fn posting_has(pl: &PostingList, doc: u32) -> bool {
+    pl.docs.binary_search(&doc).is_ok()
 }
 
 fn lower_bound_docs(docs: &[u32], from: usize, target: u32) -> usize {

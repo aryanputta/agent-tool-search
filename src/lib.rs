@@ -8,8 +8,9 @@ pub mod bm25;
 pub mod dataset;
 pub mod eval;
 pub mod hybrid;
+pub mod jsonl;
 pub mod schema;
 pub mod tokenize;
 
-pub use hybrid::HybridIndex;
+pub use hybrid::{Hit, HybridIndex, SearchOpts, SearchOutcome, DEFAULT_MIN_CONFIDENCE};
 pub use schema::Tool;
