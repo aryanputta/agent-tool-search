@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: agent-tool-search
+Description: Zero-dependency C11 BM25F + trigram tool-schema retrieval
+Version: @VERSION@
+Libs: -L${libdir} -lagent_tool_search -lm
+Cflags: -I${includedir}

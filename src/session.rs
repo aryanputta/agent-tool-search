@@ -161,7 +161,7 @@ impl CacheStrategy {
             "naive" | "naive_per_turn" | "per_turn" => Some(Self::NaivePerTurn),
             "append" | "append_only" | "top_header" => Some(Self::AppendOnly),
             "tail" | "tail_injected" | "deferred" => Some(Self::TailInjected),
-            "domain" | "domain_partitioned" | "subagent" | "namespace" => {
+            "domain" | "domain_partitioned" | "domain_subagent" | "subagent" | "namespace" => {
                 Some(Self::DomainPartitioned)
             }
             _ => None,

@@ -1,0 +1,10 @@
+{"id":"stripe.create_refund","namespace":"stripe","name":"create_refund","description":"Refund a card charge or payment intent.","tags":["payments","refund","card"]}
+{"id":"stripe.create_payment_intent","namespace":"stripe","name":"create_payment_intent","description":"Create a PaymentIntent to collect a card payment.","tags":["payments","charge"]}
+{"id":"github.create_pull_request","namespace":"github","name":"create_pull_request","description":"Open a pull request against a repository.","tags":["vcs","pr"]}
+{"id":"github.request_reviewers","namespace":"github","name":"request_reviewers","description":"Request reviewers on a pull request.","tags":["vcs","review"]}
+{"id":"k8s.rollout_restart","namespace":"k8s","name":"rollout_restart","description":"Restart a kubernetes deployment rollout.","tags":["k8s","deploy"]}
+{"id":"k8s.get_pods","namespace":"k8s","name":"get_pods","description":"List pods in a namespace.","tags":["k8s","pods"]}
+{"id":"slack.post_message","namespace":"slack","name":"post_message","description":"Send a slack message to a channel.","tags":["chat","slack"]}
+{"id":"ramp.block_vendor_payout","namespace":"ramp","name":"block_vendor_payout","description":"Freeze a suspicious vendor payout.","tags":["spend","vendor"]}
+{"id":"postgres.explain_query","namespace":"postgres","name":"explain_query","description":"EXPLAIN a SQL query.","tags":["db","sql"]}
+{"id":"aws.s3_get_object","namespace":"aws","name":"s3_get_object","description":"Download an object from S3.","tags":["aws","s3"]}
