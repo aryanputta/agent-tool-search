@@ -25,6 +25,8 @@ pub struct Tool {
     pub tags: Vec<String>,
     /// Estimated prompt tokens if this tool's JSON schema is injected.
     pub schema_tokens: u32,
+    /// Stable corpus id used by public-dataset qrels (`apibank_tool_33`).
+    pub key: String,
 }
 
 impl Tool {
@@ -135,8 +137,12 @@ mod tests {
             }],
             tags: vec!["payments".into()],
             schema_tokens: 0,
+            key: String::new(),
         };
         t.finalize_tokens();
+        if t.key.is_empty() {
+            t.key = t.qualified_name();
+        }
         let j = t.to_json();
         assert!(j.contains("\"name\":\"create_refund\""));
         assert!(j.contains("charge_id"));

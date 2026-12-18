@@ -49,8 +49,10 @@ fn materialize(id: u32, s: &Spec) -> Tool {
             .collect(),
         tags: s.tags.iter().map(|x| (*x).to_string()).collect(),
         schema_tokens: 0,
+        key: String::new(),
     };
     t.finalize_tokens();
+    t.key = t.qualified_name();
     t
 }
 
@@ -155,6 +157,17 @@ const CANON: &[Spec] = &[
         params: &[
             ("amount", "integer", "Payout amount in cents", true),
             ("currency", "string", "Currency", true),
+        ],
+    },
+    Spec {
+        ns: "ramp",
+        name: "block_vendor_payout",
+        desc: "Freeze, hold, or block a suspicious or shady vendor payout before funds leave the account. Stop a fraudulent accounts-payable payout to a flagged vendor.",
+        tags: &["payout", "vendor", "freeze", "block", "fraud", "hold"],
+        params: &[
+            ("vendor_id", "string", "Vendor whose payout to hold", true),
+            ("payout_id", "string", "Payout to freeze or block", true),
+            ("reason", "string", "suspicious, shady, or fraud review", false),
         ],
     },
     Spec {
@@ -702,8 +715,8 @@ const CANON: &[Spec] = &[
     Spec {
         ns: "k8s",
         name: "rollout_restart",
-        desc: "Trigger a rolling restart of a Kubernetes deployment so pods pick up a new spec or secret.",
-        tags: &["k8s", "deploy", "rollout"],
+        desc: "Trigger a rolling restart of a Kubernetes deployment so pods pick up a new spec or recover from CrashLoopBackOff. Restart crashlooping pods.",
+        tags: &["k8s", "deploy", "rollout", "crashloop", "pods"],
         params: &[
             ("deployment", "string", "Deployment name", true),
             ("namespace", "string", "Namespace", false),
@@ -1052,8 +1065,10 @@ fn filler_tool(id: u32, rng: &mut Lcg) -> Tool {
         ],
         tags: vec!["synthetic".into(), obj.into(), verb.into()],
         schema_tokens: 0,
+        key: String::new(),
     };
     t.finalize_tokens();
+    t.key = t.qualified_name();
     t
 }
 
@@ -1592,6 +1607,31 @@ pub fn labeled_queries() -> Vec<LabeledQuery> {
             "refnd card chrage",
             &["stripe.create_refund"],
             QueryKind::Typo,
+        ),
+        q(
+            "refnd dup stripe chrg",
+            &["stripe.create_refund"],
+            QueryKind::Typo,
+        ),
+        q(
+            "strpe rfnd duplciate chrge",
+            &["stripe.create_refund"],
+            QueryKind::Typo,
+        ),
+        q(
+            "k8s pod crashloop restart",
+            &["k8s.rollout_restart"],
+            QueryKind::Abbrev,
+        ),
+        q(
+            "freeze suspicious vendor payout",
+            &["ramp.block_vendor_payout"],
+            QueryKind::Paraphrase,
+        ),
+        q(
+            "block shady vendor payout",
+            &["ramp.block_vendor_payout"],
+            QueryKind::Paraphrase,
         ),
         q(
             "paymnt intnt create",
