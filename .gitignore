@@ -4,3 +4,9 @@
 .vscode
 bench/data/
 **/__pycache__/
+*.parquet
+.DS_Store
+*.orig
+*.swp
+*.swo
+bench/*.pyc

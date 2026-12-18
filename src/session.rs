@@ -1,23 +1,19 @@
-//! Cache-preserving append-only tool loader for multi-turn agent sessions.
+//! Cache-preserving session loaders for multi-turn agent tool use.
 //!
-//! Naive top-k swap mutates the serialized tool prefix every turn and busts the
-//! LLM prompt/KV cache. `ToolSession` keeps an ordered, append-only list of
-//! already-injected schemas so previously written bytes never move.
+//! Two production layouts:
 //!
-//! Prompt layout (stable section headers, append-only bodies):
+//! **Top-header append-only** (`CacheStrategy::AppendOnly`): loaded schemas live
+//! in the header. Already-written tool JSON never moves, but *new* tools splice
+//! *before* the dialogue and break full-prompt LCP.
 //!
-//! ```text
-//! {system_prompt}
-//! <|tool_schemas|>
-//! {canonical JSON, one tool per line, append-only}
-//! <|prior_turns|>
-//! {completed user/assistant turns, append-only}
-//! <|current_turn|>
-//! user: {this turn}
-//! ```
+//! **Tail-injected deferred** (`CacheStrategy::TailInjected` /
+//! `TailInjectedSession`): the header is frozen as `[system + tool_search meta
+//! schema]`. Newly discovered schemas are emitted only as a canonical
+//! `<|tool_result|>` JSON block at the **tail** of turn `t`, so the entire
+//! previous prompt is a byte prefix of the next prompt.
 //!
 //! Cache accounting is **exact byte-level LCP** of the previous full prompt
-//! vs this turn's full prompt — not an estimate of "the tool block probably hit".
+//! vs this turn's full prompt.
 //!
 //! Published prompt-cache prices used for billed $ (documented, not invented):
 //! - Anthropic Claude Sonnet: **$3.00 / MTok** input, cache write **1.25×**, cache read **0.10×**
@@ -30,10 +26,40 @@ use std::time::Instant;
 
 use crate::eval::percentile_us;
 use crate::hybrid::{HybridIndex, SearchOpts, SearchOutcome};
-use crate::schema::Tool;
+use crate::schema::{Tool, ToolParam};
 
 /// Default system prompt frozen for cache-stable serialization.
 pub const SYSTEM_PROMPT: &str = "You are a function-calling engineering agent. Use only the tools listed under <|tool_schemas|>. Do not invent tools.\n";
+
+/// Frozen system prompt for tail-injected sessions (header never mentions catalog tools).
+pub const TAIL_SYSTEM_PROMPT: &str = "You are a function-calling engineering agent. The static header lists only tool_search.search. Additional tool schemas arrive as <|tool_result|> JSON at the end of a turn and remain available later. Do not invent tools.\n";
+
+/// Tiny static meta-tool that lives in the frozen header of a tail-injected session.
+pub fn meta_search_tool() -> Tool {
+    let mut t = Tool {
+        id: u32::MAX,
+        namespace: "tool_search".into(),
+        name: "search".into(),
+        description: "Retrieve additional callable tool schemas for this user turn. Matching schemas are injected as a tool_result at the tail of the turn.".into(),
+        params: vec![ToolParam {
+            name: "query".into(),
+            ty: "string".into(),
+            description: "Natural-language description of the needed capability".into(),
+            required: true,
+        }],
+        tags: vec!["meta".into()],
+        schema_tokens: 0,
+        key: "tool_search.search".into(),
+    };
+    t.finalize_tokens();
+    t
+}
+
+pub fn meta_tool_block() -> String {
+    let mut s = meta_search_tool().to_json();
+    s.push('\n');
+    s
+}
 
 /// Anthropic Claude 3.5/4 Sonnet published prompt-cache rates.
 pub const ANTHROPIC_SONNET: CachePricing = CachePricing {
@@ -68,13 +94,48 @@ impl CachePricing {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionMode {
+pub enum CacheStrategy {
     /// Every catalog tool is injected on turn 0 and never changes.
     FullDump,
     /// Replace the tool block with this turn's top-k (rank order) every turn.
     NaivePerTurn,
-    /// Append newly retrieved tools; never reorder or delete mid-TTL.
+    /// Append newly retrieved tools in the top-level tool header.
     AppendOnly,
+    /// Freeze `[system + meta-tool]` and inject new schemas only at the tail.
+    TailInjected,
+}
+
+/// Back-compat alias.
+pub type SessionMode = CacheStrategy;
+
+impl CacheStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullDump => "full_dump",
+            Self::NaivePerTurn => "naive_per_turn",
+            Self::AppendOnly => "append_only",
+            Self::TailInjected => "tail_injected",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dump" | "full_dump" | "full" => Some(Self::FullDump),
+            "naive" | "naive_per_turn" | "per_turn" => Some(Self::NaivePerTurn),
+            "append" | "append_only" | "top_header" => Some(Self::AppendOnly),
+            "tail" | "tail_injected" | "deferred" => Some(Self::TailInjected),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullDump => "Full Prompt Dump",
+            Self::NaivePerTurn => "Naive Per-Turn Search",
+            Self::AppendOnly => "Top-Header Append-Only",
+            Self::TailInjected => "Tail-Injected Deferred",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,7 +145,7 @@ pub struct SessionOpts {
     pub allowed_namespaces: Option<Vec<String>>,
     pub max_loaded_tools: Option<usize>,
     pub ttl_turns: Option<u32>,
-    pub mode: SessionMode,
+    pub mode: CacheStrategy,
     pub system_prompt: String,
 }
 
@@ -96,7 +157,7 @@ impl Default for SessionOpts {
             allowed_namespaces: None,
             max_loaded_tools: None,
             ttl_turns: None,
-            mode: SessionMode::AppendOnly,
+            mode: CacheStrategy::AppendOnly,
             system_prompt: SYSTEM_PROMPT.to_string(),
         }
     }
@@ -131,6 +192,9 @@ pub struct SessionTurn {
     pub cache: TurnCacheAccounting,
     pub prompt: String,
     pub tool_block: String,
+    pub newly_loaded_schemas: Vec<String>,
+    pub already_loaded_names: Vec<String>,
+    pub mode: CacheStrategy,
 }
 
 /// Per-session append-only loader.
@@ -146,6 +210,9 @@ pub struct ToolSession {
     opts: SessionOpts,
 }
 
+/// `ToolSession` configured for tail-injected deferred loading.
+pub type TailInjectedSession = ToolSession;
+
 impl ToolSession {
     pub fn new(id: impl Into<String>, opts: SessionOpts) -> Self {
         Self {
@@ -158,6 +225,17 @@ impl ToolSession {
             turns_since_compact: 0,
             opts,
         }
+    }
+
+    /// Frozen-header session: new schemas only appear at the tail of turn `t`.
+    pub fn tail_injected(id: impl Into<String>, mut opts: SessionOpts) -> TailInjectedSession {
+        opts.mode = CacheStrategy::TailInjected;
+        if opts.system_prompt == SYSTEM_PROMPT {
+            opts.system_prompt = TAIL_SYSTEM_PROMPT.to_string();
+        }
+        let mut s = Self::new(id, opts);
+        s.last_tool_block = meta_tool_block();
+        s
     }
 
     pub fn opts(&self) -> &SessionOpts {
@@ -190,7 +268,9 @@ impl ToolSession {
         }
         self.loaded.clear();
         self.loaded_set.clear();
-        self.last_tool_block.clear();
+        if self.opts.mode != CacheStrategy::TailInjected {
+            self.last_tool_block.clear();
+        }
         self.turns_since_compact = 0;
         true
     }
@@ -203,7 +283,11 @@ impl ToolSession {
     }
 
     /// Canonical NDJSON tool block: one `Tool::to_json()` per line, session order.
+    /// Tail-injected sessions freeze this as the single meta-tool schema.
     pub fn serialize_tool_block(&self, tools: &[Tool]) -> String {
+        if self.opts.mode == CacheStrategy::TailInjected {
+            return meta_tool_block();
+        }
         let mut s = String::new();
         for &id in &self.loaded {
             if let Some(t) = tools.get(id as usize) {
@@ -211,6 +295,20 @@ impl ToolSession {
                 s.push('\n');
             }
         }
+        s
+    }
+
+    fn serialize_tool_result(tools: &[Tool], newly: &[u32]) -> String {
+        let mut s = String::from("<|tool_result|>\n{\"newly_loaded\":[");
+        for (i, id) in newly.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            if let Some(t) = tools.get(*id as usize) {
+                s.push_str(&t.to_json());
+            }
+        }
+        s.push_str("]}\n");
         s
     }
 
@@ -225,14 +323,31 @@ impl ToolSession {
         s
     }
 
-    /// Build the serialized prompt. When the tool block is unchanged, this
-    /// *only appends* to the previous prompt so the entire prior prompt is a
-    /// byte prefix. When tools are appended, the new header is spliced in and
-    /// LCP stops at the last previously loaded schema.
-    pub fn render_prompt(&self, tools: &[Tool], current_user: &str) -> (String, String) {
+    /// Build the serialized prompt.
+    ///
+    /// Tail-injected: only append at the end (new schemas in `<|tool_result|>`).
+    /// Top-header append-only: splice new tools into the header when the set grows.
+    pub fn render_prompt(
+        &self,
+        tools: &[Tool],
+        current_user: &str,
+        newly: &[u32],
+    ) -> (String, String) {
         let tool_block = self.serialize_tool_block(tools);
         let header = self.header(&tool_block);
-        let prompt = if self.last_prompt.is_empty() {
+        let prompt = if self.opts.mode == CacheStrategy::TailInjected {
+            let result = Self::serialize_tool_result(tools, newly);
+            if self.last_prompt.is_empty() {
+                format!(
+                    "{header}<|prior_turns|>\n<|current_turn|>\nuser: {current_user}\n{result}"
+                )
+            } else {
+                format!(
+                    "{}assistant: (ok)\nuser: {current_user}\n{result}",
+                    self.last_prompt
+                )
+            }
+        } else if self.last_prompt.is_empty() {
             format!("{header}<|prior_turns|>\n<|current_turn|>\nuser: {current_user}\n")
         } else if tool_block == self.last_tool_block {
             format!(
@@ -250,7 +365,7 @@ impl ToolSession {
     }
 
     fn seed_dump(&mut self, tools: &[Tool]) {
-        if self.opts.mode != SessionMode::FullDump || !self.loaded.is_empty() {
+        if self.opts.mode != CacheStrategy::FullDump || !self.loaded.is_empty() {
             return;
         }
         for (i, t) in tools.iter().enumerate() {
@@ -310,7 +425,7 @@ impl ToolSession {
         let allowed = self.opts.allowed_namespaces.clone();
         let allowed_ref = allowed.as_deref();
         let k = self.opts.k.max(1);
-        let outcome = if self.opts.mode == SessionMode::FullDump {
+        let outcome = if self.opts.mode == CacheStrategy::FullDump {
             SearchOutcome {
                 hits: Vec::new(),
                 abstained: false,
@@ -329,10 +444,16 @@ impl ToolSession {
             )
         };
 
+        let already_loaded_names: Vec<String> = self
+            .loaded
+            .iter()
+            .filter_map(|id| tools.get(*id as usize).map(|t| t.qualified_name()))
+            .collect();
+
         let mut appended = Vec::new();
         match self.opts.mode {
-            SessionMode::FullDump => {}
-            SessionMode::NaivePerTurn => {
+            CacheStrategy::FullDump => {}
+            CacheStrategy::NaivePerTurn => {
                 self.loaded.clear();
                 self.loaded_set.clear();
                 if !outcome.abstained {
@@ -354,7 +475,7 @@ impl ToolSession {
                     }
                 }
             }
-            SessionMode::AppendOnly => {
+            CacheStrategy::AppendOnly | CacheStrategy::TailInjected => {
                 if !outcome.abstained {
                     let ids: Vec<u32> = outcome.hits.iter().map(|h| h.doc).collect();
                     appended = self.append_new(tools, &ids);
@@ -362,9 +483,13 @@ impl ToolSession {
             }
         }
 
-        let (prompt, tool_block) = self.render_prompt(tools, query);
+        let (prompt, tool_block) = self.render_prompt(tools, query, &appended);
         let cache = account_turn(&self.last_prompt, &prompt, &self.last_tool_block, &tool_block);
         let latency_us = t0.elapsed().as_micros() as u64;
+        let newly_loaded_schemas: Vec<String> = appended
+            .iter()
+            .filter_map(|id| tools.get(*id as usize).map(|t| t.to_json()))
+            .collect();
 
         self.last_prompt = prompt.clone();
         self.last_tool_block = tool_block.clone();
@@ -381,6 +506,9 @@ impl ToolSession {
             cache,
             prompt,
             tool_block,
+            newly_loaded_schemas,
+            already_loaded_names,
+            mode: self.opts.mode,
         }
     }
 }
@@ -607,11 +735,7 @@ pub fn eval_multiturn(
     opts: SessionOpts,
 ) -> MultiTurnReport {
     let mut r = MultiTurnReport {
-        strategy: match opts.mode {
-            SessionMode::FullDump => "Full Prompt Dump".into(),
-            SessionMode::NaivePerTurn => "Naive Per-Turn Search".into(),
-            SessionMode::AppendOnly => "Cache-Preserving Append-Only".into(),
-        },
+        strategy: opts.mode.label().to_string(),
         n_tools: tools.len(),
         ..MultiTurnReport::default()
     };
@@ -619,7 +743,11 @@ pub fn eval_multiturn(
         if traj.turns.is_empty() {
             continue;
         }
-        let mut sess = ToolSession::new(format!("{}-{}", traj.id, i), opts.clone());
+        let mut sess = if opts.mode == CacheStrategy::TailInjected {
+            ToolSession::tail_injected(format!("{}-{}", traj.id, i), opts.clone())
+        } else {
+            ToolSession::new(format!("{}-{}", traj.id, i), opts.clone())
+        };
         r.n_sessions += 1;
         for (ti, turn) in traj.turns.iter().enumerate() {
             let st = sess.search_turn(tools, index, &turn.query);
@@ -699,7 +827,7 @@ mod tests {
             "inv",
             SessionOpts {
                 k: 5,
-                mode: SessionMode::AppendOnly,
+                mode: CacheStrategy::AppendOnly,
                 ..SessionOpts::default()
             },
         );
@@ -740,7 +868,7 @@ mod tests {
             "naive",
             SessionOpts {
                 k: 5,
-                mode: SessionMode::NaivePerTurn,
+                mode: CacheStrategy::NaivePerTurn,
                 ..SessionOpts::default()
             },
         );
@@ -748,7 +876,7 @@ mod tests {
             "ap",
             SessionOpts {
                 k: 5,
-                mode: SessionMode::AppendOnly,
+                mode: CacheStrategy::AppendOnly,
                 ..SessionOpts::default()
             },
         );
@@ -788,7 +916,7 @@ mod tests {
             SessionOpts {
                 k: 5,
                 min_confidence: Some(DEFAULT_MIN_CONFIDENCE),
-                mode: SessionMode::AppendOnly,
+                mode: CacheStrategy::AppendOnly,
                 ..SessionOpts::default()
             },
         );
@@ -824,7 +952,7 @@ mod tests {
             SessionOpts {
                 k: 8,
                 allowed_namespaces: Some(allowed.clone()),
-                mode: SessionMode::AppendOnly,
+                mode: CacheStrategy::AppendOnly,
                 ..SessionOpts::default()
             },
         );
@@ -859,7 +987,7 @@ mod tests {
             SessionOpts {
                 k: 5,
                 ttl_turns: Some(3),
-                mode: SessionMode::AppendOnly,
+                mode: CacheStrategy::AppendOnly,
                 ..SessionOpts::default()
             },
         );
@@ -871,5 +999,63 @@ mod tests {
         let _ = s.search_turn(&tools, &idx, "k8s rollout restart");
         assert!(s.compact_on_ttl_expiry());
         assert!(s.loaded_ids().is_empty());
+    }
+
+    #[test]
+    fn tail_injected_full_prompt_prefix_invariant() {
+        let (tools, idx) = catalog();
+        let mut s = ToolSession::tail_injected(
+            "tail",
+            SessionOpts {
+                k: 5,
+                min_confidence: Some(DEFAULT_MIN_CONFIDENCE),
+                ..SessionOpts::default()
+            },
+        );
+        let header0 = s.header(&s.serialize_tool_block(&tools));
+        let q_new = "refund a duplicate card charge";
+        let q_other = "open a github pr and request reviewers";
+        let q_reuse = "refund a duplicate card charge";
+        let q_ood = "rotate leaked prod api key";
+
+        let t1 = s.search_turn(&tools, &idx, q_new);
+        assert_eq!(t1.mode, CacheStrategy::TailInjected);
+        assert!(
+            t1.prompt.starts_with(&header0),
+            "turn 1 must start with the frozen header"
+        );
+        assert!(
+            !t1.appended.is_empty() || t1.outcome.abstained,
+            "first in-catalog query should load tools or abstain"
+        );
+        let prev = t1.prompt.clone();
+
+        let t2 = s.search_turn(&tools, &idx, q_other);
+        assert!(
+            t2.prompt.starts_with(&prev),
+            "discovering brand-new tools must still preserve the entire prior prompt"
+        );
+        assert!(t2.cache.prefix_cache_hit);
+        assert!(t2.tool_block.starts_with(&t1.tool_block));
+        assert_eq!(t2.tool_block, t1.tool_block, "header tool block is frozen");
+        let prev = t2.prompt.clone();
+
+        let t3 = s.search_turn(&tools, &idx, q_reuse);
+        assert!(t3.prompt.starts_with(&prev));
+        assert!(t3.cache.prefix_cache_hit);
+        assert!(
+            t3.appended.is_empty(),
+            "reuse should emit 0 new schemas, got {:?}",
+            t3.appended
+        );
+        let prev = t3.prompt.clone();
+
+        let t4 = s.search_turn(&tools, &idx, q_ood);
+        assert!(t4.prompt.starts_with(&prev));
+        assert!(t4.cache.prefix_cache_hit);
+        if t4.outcome.abstained {
+            assert!(t4.appended.is_empty());
+            assert!(t4.newly_loaded_schemas.is_empty());
+        }
     }
 }

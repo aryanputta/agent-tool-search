@@ -15,4 +15,6 @@ pub mod tokenize;
 
 pub use hybrid::{Hit, HybridIndex, SearchOpts, SearchOutcome, DEFAULT_MIN_CONFIDENCE};
 pub use schema::Tool;
-pub use session::{SessionMode, SessionOpts, ToolSession, TurnCacheAccounting};
+pub use session::{
+    CacheStrategy, SessionMode, SessionOpts, TailInjectedSession, ToolSession, TurnCacheAccounting,
+};
