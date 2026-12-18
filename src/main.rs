@@ -14,7 +14,7 @@ use tool_search::eval::{
 use tool_search::hybrid::{HybridIndex, SearchOpts};
 use tool_search::jsonl::{load_queries_jsonl, load_tools_jsonl, load_trajectories_jsonl};
 use tool_search::session::{
-    eval_multiturn, merge_tools, MultiTurnReport, SessionMode, SessionOpts, ANTHROPIC_SONNET,
+    eval_multiturn, merge_tools, CacheStrategy, MultiTurnReport, SessionOpts, ANTHROPIC_SONNET,
     OPENAI_GPT4O,
 };
 
@@ -196,7 +196,7 @@ fn run_size(w: &mut impl Write, n: usize, warmup: u32, iters: u32, samples: bool
     let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
 
     let dump = eval_dump(&tools, warmup.min(2), iters.max(5));
-    let grep = eval_grep(&tools, warmup.min(2), iters.max(5).min(8));
+    let grep = eval_grep(&tools, warmup.min(2), iters.clamp(5, 8));
     let bm = eval_bm25(&tools, &index, warmup, iters);
     let hyb = eval_hybrid(&tools, &index, warmup, iters);
 
@@ -333,7 +333,7 @@ fn cmd_eval_dataset(mut args: impl Iterator<Item = String>) {
         index.bm25().n_terms()
     );
 
-    let dump = eval_dump(&tools, warmup.min(1), iters.max(3).min(8));
+    let dump = eval_dump(&tools, warmup.min(1), iters.clamp(3, 8));
     let mut grep = if skip_grep {
         Metrics {
             n_docs: tools.len(),
@@ -549,19 +549,22 @@ fn cmd_eval_multiturn(mut args: impl Iterator<Item = String>) {
         ..SessionOpts::default()
     };
     let mut dump_opts = base_opts.clone();
-    dump_opts.mode = SessionMode::FullDump;
+    dump_opts.mode = CacheStrategy::FullDump;
     let mut naive_opts = base_opts.clone();
-    naive_opts.mode = SessionMode::NaivePerTurn;
+    naive_opts.mode = CacheStrategy::NaivePerTurn;
     let mut ap_opts = base_opts.clone();
-    ap_opts.mode = SessionMode::AppendOnly;
+    ap_opts.mode = CacheStrategy::AppendOnly;
+    let mut tail_opts = base_opts.clone();
+    tail_opts.mode = CacheStrategy::TailInjected;
 
     let dump = eval_multiturn(&tools, &index, &traj, dump_opts);
     let naive = eval_multiturn(&tools, &index, &traj, naive_opts);
     let ap = eval_multiturn(&tools, &index, &traj, ap_opts);
+    let tail = eval_multiturn(&tools, &index, &traj, tail_opts);
 
     let out = io::stdout();
     let mut w = io::BufWriter::new(out.lock());
-    print_multiturn_tables(&mut w, &dump, &naive, &ap);
+    print_multiturn_tables(&mut w, &dump, &naive, &ap, &tail);
     let _ = w.flush();
 }
 
@@ -570,6 +573,7 @@ fn print_multiturn_tables(
     dump: &MultiTurnReport,
     naive: &MultiTurnReport,
     ap: &MultiTurnReport,
+    tail: &MultiTurnReport,
 ) {
     let _ = writeln!(w);
     let _ = writeln!(
@@ -607,7 +611,8 @@ fn print_multiturn_tables(
     let _ = writeln!(w, "  {}", "─".repeat(142));
     mt_row(w, dump, false);
     mt_row(w, naive, false);
-    mt_row(w, ap, true);
+    mt_row(w, ap, false);
+    mt_row(w, tail, true);
     let _ = writeln!(w);
     let hdr2 = format!(
         "  {:<32} {:>16} {:>16} {:>12} {:>12}",
@@ -619,7 +624,7 @@ fn print_multiturn_tables(
     );
     let _ = writeln!(w, "\x1b[2m{hdr2}\x1b[0m");
     let _ = writeln!(w, "  {}", "─".repeat(90));
-    for (r, hi) in [(dump, false), (naive, false), (ap, true)] {
+    for (r, hi) in [(dump, false), (naive, false), (ap, false), (tail, true)] {
         let paint = if hi { "\x1b[32;1m" } else { "\x1b[0m" };
         let _ = writeln!(
             w,
@@ -644,12 +649,16 @@ fn print_multiturn_tables(
         w,
         "         uncached/s write/s read/s = mean tokens per session. Dump loads the full catalog once."
     );
-    if ap.avg_loaded_end() > (ap.n_turns as f64 / ap.n_sessions.max(1) as f64) * 3.0 {
+    let _ = writeln!(
+        w,
+        "         tail-injected freezes [system+meta-tool] and appends new schemas only at the turn tail."
+    );
+    if tail.avg_loaded_end() > (tail.n_turns as f64 / tail.n_sessions.max(1) as f64) * 3.0 {
         let _ = writeln!(
             w,
-            "         trade-off: append-only loaded_tools grew (avg {:.1}, max {}) — wide domain hops accumulate schemas.",
-            ap.avg_loaded_end(),
-            ap.loaded_end_max
+            "         trade-off: loaded_tools still accumulate (tail avg {:.1}, max {}) — wide domain hops.",
+            tail.avg_loaded_end(),
+            tail.loaded_end_max
         );
     }
 }

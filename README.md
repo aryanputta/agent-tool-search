@@ -1,18 +1,60 @@
 # tool-search
 
-Specialized retrieval over MCP / OpenAPI **tool schemas**, so an agent loads a handful of tools per turn instead of stuffing thousands of JSON schemas into the context window — or asking the model to grep a filesystem of specs.
+Sub-millisecond Rust retrieval over MCP / OpenAPI **tool schemas**, so an agent loads a handful of tools per turn instead of stuffing thousands of JSON schemas into the prompt — and so **multi-turn sessions keep the LLM prompt cache**.
 
-This is a retrieval problem (field-weighted lexical matching, typos/abbreviations, paraphrase) sitting on the hot path of every tool-using agent. The implementation is a small Rust crate: inverted BM25F, inverted character-trigram postings with IDF + DF pruning, int8 hashed-vector rerank, RBAC namespace masks, and calibrated confidence abstention. No embeddings service, no GPU, no invented metrics.
+`std` only. No embeddings service, no GPU. BM25F + inverted trigrams + int8 hashed-vector rerank, with RBAC namespace masks and calibrated abstention.
+
+## Quickstart (≈60 seconds)
+
+```bash
+git clone https://github.com/aryanputta/agent-tool-search
+cd agent-tool-search
+cargo build --release
+./target/release/tool-search search --n 2000 --k 5 --query "refund a duplicate card charge"
+```
+
+HTTP sidecar (same compiled indexes, not a mock):
+
+```bash
+cargo run --release --bin tool-search-server   # BIND=0.0.0.0:8787
+# one-shot search
+curl -s localhost:8787/api/search -d '{"q":"open a github pr","n":5000}'
+# multi-turn, tail-injected (frozen header + new schemas at the message tail)
+curl -s localhost:8787/v1/sessions/eng-1/search -d '{"q":"refund a duplicate charge","n":5000,"mode":"tail_injected"}'
+curl -s -X DELETE localhost:8787/v1/sessions/eng-1
+```
+
+Rust library:
+
+```rust
+use tool_search::hybrid::HybridIndex;
+use tool_search::session::{SessionOpts, ToolSession};
+
+let idx = HybridIndex::build(&tools);
+let mut sess = ToolSession::tail_injected("s1", SessionOpts { k: 5, ..Default::default() });
+let turn = sess.search_turn(&tools, &idx, "refund a duplicate card charge");
+// turn.newly_loaded_schemas, turn.already_loaded_names, turn.cache
+```
+
+Reproduce every table in this README:
+
+```bash
+cargo test --release
+./bench/demo.sh --sizes 500,2000,5000,10000,20000
+./bench/run_real_benchmarks.sh
+./bench/run_multiturn_benchmark.sh
+```
 
 ## The bottleneck
 
 | Approach | What the model sees | Failure mode |
 | --- | --- | --- |
-| Full catalog dump | every tool JSON, every turn | prompt tokens scale with *N*; p50/p99 and $ follow |
-| “Just grep the JSON” | still the whole corpus, plus a linear scan | substring hits; weak ranking; still no token cut; cost grows with *N* |
-| **tool-search** | top-*k* schemas (here *k*=5) | must actually retrieve the right tool |
+| Full catalog dump | every tool JSON, every turn | prompt tokens scale with *N*; $ and TTFT follow |
+| Naive per-turn top-*k* | a new tool list each turn | tiny prompt, but **prefix cache bust** when top-*k* changes |
+| Top-header append-only | growing tool list in the header | 100% *tool-block* prefix; full-prompt prefix dies when new tools splice *before* dialogue |
+| **Tail-injected deferred** | frozen `[system + tool_search meta-tool]`; new schemas only at the **tail** of turn *t* | 100% full-prompt prefix; earlier-turn tools stay available |
 
-Grep is a serious baseline: many queries share tokens with the serialized spec, so **Recall@5 can look fine while MRR is worse**. Dump has trivial recall 1.0 because nothing is retrieved — you paid for every token.
+Grep is a serious single-turn baseline (Recall@5 can look fine while MRR is worse). Dump has trivial recall 1.0 because nothing is retrieved — you paid for every token.
 
 ## Architecture
 
@@ -35,42 +77,13 @@ query
 
 Field weights (BM25F): `name=6.5`, `namespace=3.0`, `params=2.2`, `tags=2.4`, `description=1.0`.
 
-## Reproduce
-
-Every number below was measured on this VM. Do not copy tables from blog posts; re-run.
-
-```bash
-./bench/demo.sh --sizes 500,2000,5000,10000,20000
-cargo test --release
-python3 bench/fetch_real_datasets.py
-./bench/run_real_benchmarks.sh
-./bench/run_multiturn_benchmark.sh
-```
-
-```bash
-cargo test --release --lib
-./target/release/tool-search search --n 10000 --k 5 --query "refnd dup stripe chrg"
-./target/release/tool-search search --n 10000 --k 5 --min-confidence 0.34 --query "rotate leaked prod api key"
-./target/release/tool-search search --n 2000 --k 5 --allowed-namespaces github,slack --query "stripe create refund"
-./target/release/tool-search eval-multiturn --corpus bench/data/bfcl_multiturn.tools.jsonl --trajectories bench/data/bfcl_multiturn.trajectories.jsonl --k 5
-```
-
-## Live playground
-
-Release HTTP server over the **same compiled indexes** (not a JS mock). Pre-builds N = 500 / 2,000 / 5,000, then serves `/`, `POST /api/search`, `GET|POST /api/bench`, plus session-scoped `POST /v1/sessions/{id}/search` and `DELETE /v1/sessions/{id}`.
-
-```bash
-cargo run --release --bin tool-search-server
-# BIND=0.0.0.0:8787 by default
-```
-
-Catalog and labels are deterministic (`src/dataset.rs`). Changing tokenizer, weights, or fusion **will** change the table; that is the point.
+Catalog and labels for the synthetic suite are deterministic (`src/dataset.rs`). Changing tokenizer, weights, or fusion **will** change that table; that is the point.
 
 ## Measured on this VM (synthetic catalog)
 
 Hardware: Intel Xeon, 4 cores, rustc 1.83.0, SIMD flags `avx512f avx2 avx sse4_2`.
 
-Parity: `cargo test --release` → **24 passed; 0 failed** (lib + bins; 19 prior tests plus 5 `ToolSession` invariants).
+Parity: `cargo test --release` → **25 passed; 0 failed**. `cargo clippy --all-targets --release -- -D warnings` is clean.
 
 Eval: **135** labeled agent queries over **89** canonical tools plus synthetic fillers. Latency is CPU search only (warmup 8, 25 timed iters/query). Concurrent QPS uses `--threads 4`. **tokens/q** for tool-search / BM25-only is the sum of `schema_tokens` for the top-5 hits; dump and grep inject the full catalog.
 
@@ -240,63 +253,50 @@ Real queries where grep/BM25 miss and hybrid ranks the gold tool #1 (400-query r
 - `Can you please query the Morning Routine scene for me?` — gold `apibank_tool_67`; hybrid #1 `apibank_tool_67`; grep `craft_Vqa_tool_20`; BM25 `apigen_tool_3223`.
 - `Can you help me modify a reminder for paying bills on March 20th at 12 PM?` — gold `apibank_tool_0,apibank_tool_7`; hybrid #1 `apibank_tool_7`; grep `toolACE_tool_15164`.
 
-## Multi-turn prompt-cache benchmark (real BFCL)
+## Multi-turn prompt cache (real BFCL v3)
 
-Naive per-turn tool search cuts the MCP tools tax, but **reordering the top-k schemas every turn mutates the prompt prefix** and invalidates the LLM KV / prompt cache. `ToolSession` (`src/session.rs`) keeps a deterministic **append-only** list of loaded schemas: already-injected JSON is never reordered, removed, or re-serialized. New hits are appended in canonical JSON order. Abstention (`confidence < min_confidence`) appends **0** tools. `allowed_namespaces` RBAC is enforced for the whole session. `compact_on_ttl_expiry()` is a no-op until the TTL fully elapses.
+Four strategies, **exact byte-level LCP**, same **200 trajectories / 745 turns** from HuggingFace `gorilla-llm/Berkeley-Function-Calling-Leaderboard` (`BFCL_v3_multi_turn_base.json` + `possible_answer` + `multi_turn_func_doc`). Gold names come from real `possible_answer` call strings (`cd(...)` → `GorillaFileSystem.cd`).
 
-Prompt bytes are `[system_prompt + tool_schemas + prior_turns + current_turn]`. Cache accounting is **exact byte-level LCP** of the previous full prompt vs this turn, not a guessed “tool block probably hit”.
+**Prices:** Anthropic Claude Sonnet **$3.00 / MTok**, write **1.25×**, read **0.10×**. OpenAI GPT-4o-class **$2.00 / MTok**, write **1.00×**, read **0.25×**.
 
-**Published prices used for billed $** (documented, not invented):
+**Prefix hit%** = share of turns `t ≥ 2` whose *entire previous prompt* is a byte prefix of this prompt. **Tool pfx%** = previous header tool-block bytes are a prefix of this header tool block.
 
-| vendor | base input | cache write | cache read |
-| --- | ---: | ---: | ---: |
-| Anthropic Claude Sonnet (prompt caching) | **$3.00 / MTok** | **1.25×** | **0.10×** |
-| OpenAI GPT-4o-class (cached input) | **$2.00 / MTok** | **1.00×** | **0.25×** |
+### Native toolset (129 real tools) · index 12.4 ms · 166.3 KiB
 
-Source files (HuggingFace `gorilla-llm/Berkeley-Function-Calling-Leaderboard`): `BFCL_v3_multi_turn_base.json`, `possible_answer/BFCL_v3_multi_turn_base.json`, `multi_turn_func_doc/*.json`. Converted to `bench/data/bfcl_multiturn.tools.jsonl` + `bfcl_multiturn.trajectories.jsonl`. **200 real trajectories, 745 user turns, 129 real tool schemas.** Ground-truth tool names come from `possible_answer` call strings (`cd(...)` → `GorillaFileSystem.cd`), not invented labels.
-
-Hardware for this section: Intel Xeon, 4 cores, rustc 1.83.0, SIMD `avx512f avx2 avx sse4_2`. `cargo test --release` → **24 passed; 0 failed**.
-
-**Prefix hit%** = share of turns `t ≥ 2` whose *entire previous prompt* is a byte prefix of this prompt. That is only true when **no tool is appended** (tools sit *before* the dialogue, so growing the tool list splices bytes in the middle). **Tool pfx%** = previous tool-block NDJSON is a byte prefix of this tool block — the production invariant that keeps already-cached tool schemas valid (Anthropic-style per-tool cache breakpoints).
-
-### Native BFCL multi-turn toolset (129 tools)
-
-Index build **16.4 ms**, **166.3 KiB**, 861 terms.
-
-| strategy | pfx hit% | tool pfx% | tool tok/turn | uncached/sess | write/sess | read/sess | recall% | p50 µs | p99 µs | Anth $/1k sess | OpenAI $/1k sess | avg loaded |
+| strategy | pfx hit% | tool pfx% | tool tok/turn | uncached/sess | write/sess | read/sess | recall% | p50 µs | p99 µs | Anth $/1k | OpenAI $/1k | avg loaded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Full Prompt Dump | 100.0 | 100.0 | 17,685 | 17,913 | 17,913 | 48,597 | 100.0 | 332 | 466 | 81.7520 | 60.1242 | 129.00 |
-| Naive Per-Turn Search | 0.2 | 0.2 | 773.5 | 3,365 | 3,365 | 148 | 75.3 | 689 | 2,100 | 12.6643 | 6.8047 | 5.00 |
-| Cache-Preserving Append-Only | 1.3 | **100.0** | 1,626.0 | 2,752 | 2,752 | 3,937 | 77.6 | 686 | 1,919 | **11.5007** | 7.4724 | 14.46 |
+| Full Prompt Dump | 100.0 | 100.0 | 17,685 | 17,913 | 17,913 | 48,597 | 100.0 | 280 | 423 | 81.7520 | 60.1242 | 129.00 |
+| Naive Per-Turn Search | 0.2 | 0.2 | 773.5 | 3,365 | 3,365 | 148 | 75.3 | 680 | 2,135 | 12.6643 | 6.8047 | 5.00 |
+| Top-Header Append-Only | 1.3 | 100.0 | 1,626 | 2,752 | 2,752 | 3,937 | 77.6 | 781 | 2,384 | 11.5007 | 7.4724 | 14.46 |
+| Tail-Injected Deferred | **100.0** | **100.0** | **100** | 2,601 | 2,601 | 4,639 | **77.6** | 683 | 2,055 | **11.1457** | 7.5216 | 14.46 |
 
-### Pooled with real BFCL Live (657 tools)
+### + BFCL Live (657 real tools) · index 66.6 ms · 901.8 KiB
 
-Same 200 trajectories against **129 multi-turn + 528 BFCL Live** schemas (all real). Index build **62.0 ms**, **901.8 KiB**, 4,319 terms.
+| strategy | pfx hit% | tool pfx% | tool tok/turn | uncached/sess | recall% | p50 µs | p99 µs | Anth $/1k | OpenAI $/1k |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full Prompt Dump | 100.0 | 100.0 | 111,442 | 111,669 | 100.0 | 2,153 | 3,163 | 509.9849 | 375.3805 |
+| Naive Per-Turn Search | 0.0 | 0.0 | 932.7 | 3,961 | 62.8 | 1,293 | 3,519 | 14.8970 | 7.9946 |
+| Top-Header Append-Only | 0.4 | 100.0 | 2,126 | 3,519 | 64.3 | 1,309 | 3,660 | 14.7072 | 9.5550 |
+| Tail-Injected Deferred | **100.0** | **100.0** | **100** | 3,365 | **64.3** | 1,266 | 3,465 | **14.3401** | 9.5989 |
 
-| strategy | pfx hit% | tool pfx% | tool tok/turn | uncached/sess | write/sess | read/sess | recall% | p50 µs | p99 µs | Anth $/1k sess | OpenAI $/1k sess | avg loaded |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Full Prompt Dump | 100.0 | 100.0 | 111,442 | 111,669 | 111,669 | 304,084 | 100.0 | 2,018 | 2,941 | 509.9849 | 375.3805 | 657.00 |
-| Naive Per-Turn Search | 0.0 | 0.0 | 932.7 | 3,961 | 3,961 | 146 | 62.8 | 1,325 | 3,653 | 14.8970 | 7.9946 | 5.00 |
-| Cache-Preserving Append-Only | 0.4 | **100.0** | 2,126.1 | 3,519 | 3,519 | 5,033 | 64.3 | 1,372 | 3,502 | **14.7072** | 9.5550 | 15.91 |
+### + ToolRet 3,000 (3,129 real tools) · index 361.4 ms · 3.6 MiB
 
-### Pooled with ToolRet subset (3,129 real tools)
+| strategy | pfx hit% | tool pfx% | tool tok/turn | uncached/sess | recall% | p50 µs | p99 µs | Anth $/1k | OpenAI $/1k |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full Prompt Dump | 100.0 | 100.0 | 433,624 | 433,852 | 100.0 | 7,761 | 8,416 | 1,981.5534 | 1,458.7191 |
+| Naive Per-Turn Search | 0.2 | 0.2 | 822.3 | 3,552 | 66.3 | 2,187 | 5,815 | 13.3637 | 7.1759 |
+| Top-Header Append-Only | 0.7 | 100.0 | 1,883 | 3,187 | 68.5 | 2,272 | 5,958 | 13.2894 | 8.6041 |
+| Tail-Injected Deferred | **100.0** | **100.0** | **100** | 3,034 | **68.5** | 2,231 | 5,949 | **12.9256** | 8.6494 |
 
-Same trajectories plus the first **3,000** real ToolRet tools (`mangopy/ToolRet-Tools`). Index build **347.1 ms**, **3.6 MiB**, 8,462 terms.
+### Honest caveats
 
-| strategy | pfx hit% | tool pfx% | tool tok/turn | uncached/sess | write/sess | read/sess | recall% | p50 µs | p99 µs | Anth $/1k sess | OpenAI $/1k sess | avg loaded |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Full Prompt Dump | 100.0 | 100.0 | 433,624 | 433,852 | 433,852 | 1,182,031 | 100.0 | 7,632 | 12,527 | 1,981.5534 | 1,458.7191 | 3,129.00 |
-| Naive Per-Turn Search | 0.2 | 0.2 | 822.3 | 3,552 | 3,552 | 143 | 66.3 | 2,145 | 5,605 | 13.3637 | 7.1759 | 5.00 |
-| Cache-Preserving Append-Only | 0.7 | **100.0** | 1,883.1 | 3,187 | 3,187 | 4,460 | 68.5 | 2,202 | 5,707 | **13.2895** | 8.6041 | 15.95 |
-
-Honest trade-offs, from this VM:
-
-- Dump wins **100% recall** and **100% full-prompt prefix hit** because the catalog never moves — and pays **$81.75 / 1k sessions** (native) to **$1,981 / 1k sessions** (3,129-tool pool) under Anthropic cache pricing.
-- Naive keeps the tool block tiny (~0.8k tokens/turn) but **busts the prefix on almost every turn t≥2** (0.0–0.2% full-prompt *and* tool-block prefix hit). Cache-read tokens collapse (~145/session). Follow-up turns cannot reuse a tool from turn 1 unless it happens to be in this turn’s top-5.
-- Append-only keeps **100% tool-block prefix bytes** on every `t≥2` turn (max loaded 24–28, not 3,129). Full-prompt prefix hit stays low (0.4–1.3%) because BFCL turns keep introducing *new* tools (`cd` then `grep` then `sort`…) and those bytes are spliced *before* the dialogue — LCP of the *entire* prior prompt therefore stops at the last previously loaded schema. That is real, not a bug in the counter. The win is **~26× more cache-read tokens** than naive (3,937 vs 148 native) plus **higher multi-turn recall** (77.6% vs 75.3% native; gold tools from earlier turns stay loaded). Anthropic $/1k sessions is lowest of the three on every corpus here. OpenAI $/1k is slightly *higher* than naive because write=1.0× and append-only’s larger tool block is written once then mostly read; naive rewrites a smaller block every turn at the write rate.
-- Sessions that hop many APIs accumulate schemas (avg loaded ~14–16 vs k=5). Use `max_loaded_tools` and `compact_on_ttl_expiry()` at a TTL boundary — never mid-TTL.
-
-Token estimates are `ceil(bytes/4)` on the serialized prompt (same estimator as single-turn `schema_tokens`). Latency is CPU for `search_turn` (retrieval + prompt render), not GPU TTFT.
+- **Tail-injected** is the layout that actually preserves the *entire* prior prompt (100% pfx hit on 545 turns t≥2) because new schemas are appended *after* previous bytes. Top-header append-only still splices before dialogue (0.4–1.3% full pfx) even though its *tool-block* prefix is 100%.
+- Anthropic $/1k is **lowest for tail-injected** on every corpus here (0.10× cache reads on a 100% prefix). OpenAI $/1k is **slightly higher than naive** (write = 1.0×; historical `<|tool_result|>` blocks stay in the prompt). It is still ~8× cheaper than dump on the native set and ~169× cheaper on the 3,129-tool pool.
+- Multi-turn recall matches top-header append-only and **beats naive** (77.6% vs 75.3% native) because gold tools from earlier turns stay loaded. Dump is 100% recall at dump prices.
+- Sessions that hop many APIs still accumulate schemas (avg ~15, max 24–28). Cap with `max_loaded_tools`; compact only via `compact_on_ttl_expiry()` after the TTL, never mid-window.
+- Retrieval is **lexical**. Queries with zero token overlap against the schema can miss; that is a real limit, not hidden by the cache numbers.
+- Latency is **CPU `search_turn`** (index + prompt render), not GPU TTFT. Prompt-cache hits should cut TTFT on the vendor side; we do not claim a measured GPU number.
+- Token estimates are `ceil(bytes/4)` on the serialized prompt.
 
 ## Layout
 
@@ -310,7 +310,7 @@ Token estimates are `ceil(bytes/4)` on the serialized prompt (same estimator as 
 | `src/dataset.rs` | deterministic catalog + 135 labeled queries |
 | `src/eval.rs` | R@k, MRR, NDCG@10, Completeness@10, p50/p99, concurrent QPS |
 | `src/jsonl.rs` | std-only JSONL corpus/qrel/trajectory loader |
-| `src/session.rs` | append-only `ToolSession`, byte-LCP cache accounting, multi-turn eval |
+| `src/session.rs` | `ToolSession` / `TailInjectedSession`, `CacheStrategy`, byte-LCP accounting |
 | `bench/demo.sh` | release build + test gate + scaling tables |
 | `bench/fetch_real_datasets.py` | BFCL Live + BFCL multi-turn + ToolRet → `bench/data/*.jsonl` |
 | `bench/run_real_benchmarks.sh` | fetch + `eval-dataset` for both public sets |

@@ -728,7 +728,10 @@ mod tests {
                 ..SearchOpts::default()
             },
         );
-        assert!(!out.hits.is_empty() || out.abstained || true);
+        assert!(out.hits.iter().all(|h| {
+            let ns = tools[h.doc as usize].namespace.as_str();
+            ns == "github" || ns == "slack"
+        }));
         for h in &out.hits {
             let ns = tools[h.doc as usize].namespace.as_str();
             assert!(

@@ -55,6 +55,11 @@ impl PostingList {
     pub fn len(&self) -> usize {
         self.docs.len()
     }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
 }
 
 #[inline]
@@ -187,7 +192,7 @@ impl Bm25Index {
 
     pub fn memory_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>();
-        for (k, _) in &self.term_ids {
+        for k in self.term_ids.keys() {
             bytes += k.len() + 8 + 4;
         }
         for p in &self.postings {

@@ -19,7 +19,7 @@ use tool_search::dataset::{canonical_count, generate_catalog, labeled_queries};
 use tool_search::eval::{eval_dump, eval_grep, eval_hybrid, Metrics};
 use tool_search::hybrid::HybridIndex;
 use tool_search::schema::Tool;
-use tool_search::session::{SessionMode, SessionOpts, ToolSession};
+use tool_search::session::{CacheStrategy, SessionOpts, ToolSession};
 
 const INDEX: &str = include_str!("../../static/index.html");
 const SIZES: [usize; 3] = [500, 2000, 5000];
@@ -148,7 +148,7 @@ fn run_bench(app: &App, warmup: u32, iters: u32) -> BenchPayload {
     for n in SIZES {
         let c = &app.catalogs[&n];
         let dump = eval_dump(&c.tools, warmup.min(2), iters.max(5));
-        let grep = eval_grep(&c.tools, warmup.min(2), iters.max(5).min(8));
+        let grep = eval_grep(&c.tools, warmup.min(2), iters.clamp(5, 8));
         let hyb = eval_hybrid(&c.tools, &c.index, warmup, iters);
         if sizes_json.len() > 1 {
             sizes_json.push(',');
@@ -434,6 +434,7 @@ fn ansi_row(name: &str, m: &Metrics, hi: bool) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_search_ansi(
     q: &str,
     n: usize,
@@ -628,6 +629,9 @@ fn session_search_json(app: &App, id: &str, body: &str) -> String {
         .and_then(|s| s.parse().ok())
         .unwrap_or(K);
     let min_c = json_field(body, "min_confidence").and_then(|s| s.parse().ok());
+    let mode = json_field(body, "mode")
+        .and_then(|s| CacheStrategy::parse(&s))
+        .unwrap_or(CacheStrategy::TailInjected);
     let allowed = json_field(body, "allowed_namespaces").map(|s| {
         s.split(',')
             .map(|x| x.trim().to_string())
@@ -639,18 +643,20 @@ fn session_search_json(app: &App, id: &str, body: &str) -> String {
     };
 
     let mut map = app.sessions.lock().unwrap();
-    let live = map.entry(id.to_string()).or_insert_with(|| LiveSession {
-        n,
-        sess: ToolSession::new(
-            id,
-            SessionOpts {
-                k,
-                min_confidence: min_c,
-                allowed_namespaces: allowed.clone(),
-                mode: SessionMode::AppendOnly,
-                ..SessionOpts::default()
-            },
-        ),
+    let live = map.entry(id.to_string()).or_insert_with(|| {
+        let opts = SessionOpts {
+            k,
+            min_confidence: min_c,
+            allowed_namespaces: allowed.clone(),
+            mode,
+            ..SessionOpts::default()
+        };
+        let sess = if mode == CacheStrategy::TailInjected {
+            ToolSession::tail_injected(id, opts)
+        } else {
+            ToolSession::new(id, opts)
+        };
+        LiveSession { n, sess }
     });
     if live.n != n {
         return format!(
@@ -671,8 +677,9 @@ fn session_search_json(app: &App, id: &str, body: &str) -> String {
         .map(|d| c.tools[*d as usize].qualified_name())
         .collect();
     format!(
-        "{{\"id\":{},\"n\":{n},\"turn\":{},\"query\":{},\"abstained\":{},\"confidence\":{:.4},\"latency_us\":{},\"appended\":{},\"loaded\":{},\"cache\":{{\"prefix_cache_hit\":{},\"cached_read_tokens\":{},\"cache_write_tokens\":{},\"uncached_input_tokens\":{},\"prompt_tokens\":{},\"tool_block_tokens\":{},\"lcp_bytes\":{},\"anthropic_usd\":{:.8},\"openai_usd\":{:.8}}}}}",
+        "{{\"id\":{},\"n\":{n},\"mode\":{},\"turn\":{},\"query\":{},\"abstained\":{},\"confidence\":{:.4},\"latency_us\":{},\"appended\":{},\"loaded\":{},\"newly_loaded_schemas\":{},\"already_loaded_names\":{},\"cache_accounting\":{{\"prefix_cache_hit\":{},\"cached_read_tokens\":{},\"cache_write_tokens\":{},\"uncached_input_tokens\":{},\"prompt_tokens\":{},\"tool_block_tokens\":{},\"lcp_bytes\":{},\"anthropic_usd\":{:.8},\"openai_usd\":{:.8}}}}}",
         json_str(id),
+        json_str(st.mode.as_str()),
         st.turn_index,
         json_str(q.trim()),
         st.outcome.abstained,
@@ -680,6 +687,8 @@ fn session_search_json(app: &App, id: &str, body: &str) -> String {
         st.latency_us,
         json_str_list(&appended),
         json_str_list(&loaded),
+        json_str_list(&st.newly_loaded_schemas),
+        json_str_list(&st.already_loaded_names),
         st.cache.prefix_cache_hit,
         st.cache.cached_read_tokens,
         st.cache.cache_write_tokens,

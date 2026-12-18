@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download real BFCL multi-turn trajectories and compare dump / naive / append-only.
+# Download real BFCL multi-turn trajectories and compare dump / naive / top-header / tail-injected.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"

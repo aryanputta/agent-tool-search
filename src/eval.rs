@@ -333,6 +333,7 @@ pub fn eval_dump(tools: &[Tool], warmup: u32, iters: u32) -> Metrics {
 }
 
 /// Generic IR eval over (query, relevant-doc-ids) pairs — used by public datasets.
+#[allow(clippy::too_many_arguments)]
 pub fn eval_ranked<F>(
     tools: &[Tool],
     queries: &[(String, Vec<u32>)],
