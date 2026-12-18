@@ -3,3 +3,4 @@
 .idea
 .vscode
 bench/data/
+**/__pycache__/

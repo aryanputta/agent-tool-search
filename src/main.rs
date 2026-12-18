@@ -12,7 +12,11 @@ use tool_search::eval::{
     sample_queries, Metrics,
 };
 use tool_search::hybrid::{HybridIndex, SearchOpts};
-use tool_search::jsonl::{load_queries_jsonl, load_tools_jsonl};
+use tool_search::jsonl::{load_queries_jsonl, load_tools_jsonl, load_trajectories_jsonl};
+use tool_search::session::{
+    eval_multiturn, merge_tools, MultiTurnReport, SessionMode, SessionOpts, ANTHROPIC_SONNET,
+    OPENAI_GPT4O,
+};
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -21,6 +25,7 @@ fn main() {
         "search" => cmd_search(args),
         "bench" => cmd_bench(args),
         "eval-dataset" => cmd_eval_dataset(args),
+        "eval-multiturn" => cmd_eval_multiturn(args),
         "hardware" => print_hardware(),
         "-h" | "--help" | "help" => print_help(),
         other => {
@@ -37,6 +42,7 @@ fn print_help() {
          Usage:\n  tool-search bench [--sizes 500,2000,5000] [--warmup N] [--iters N] [--threads N]\n  \
          tool-search search --n 2000 --k 5 [--min-confidence 0.34] --query \"...\"\n  \
          tool-search eval-dataset --corpus tools.jsonl --queries q.jsonl [--threads 4] [--grep-max-queries N]\n  \
+         tool-search eval-multiturn --corpus tools.jsonl --trajectories traj.jsonl [--extra-corpus extra.jsonl] [--extra-limit N] [--k 5]\n  \
          tool-search hardware\n"
     );
 }
@@ -467,6 +473,203 @@ fn cmd_eval_dataset(mut args: impl Iterator<Item = String>) {
         }
     }
     let _ = w.flush();
+}
+
+fn cmd_eval_multiturn(mut args: impl Iterator<Item = String>) {
+    use std::path::PathBuf;
+    let mut corpus = PathBuf::new();
+    let mut traj_path = PathBuf::new();
+    let mut extras: Vec<PathBuf> = Vec::new();
+    let mut extra_limit: Option<usize> = None;
+    let mut k = 5usize;
+    let mut min_conf: Option<f32> = None;
+    let mut max_loaded: Option<usize> = None;
+    let mut max_traj: Option<usize> = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--corpus" => corpus = PathBuf::from(args.next().unwrap_or_default()),
+            "--trajectories" => traj_path = PathBuf::from(args.next().unwrap_or_default()),
+            "--extra-corpus" => extras.push(PathBuf::from(args.next().unwrap_or_default())),
+            "--extra-limit" => extra_limit = args.next().and_then(|x| x.parse().ok()),
+            "--k" => k = args.next().and_then(|x| x.parse().ok()).unwrap_or(k),
+            "--min-confidence" => min_conf = args.next().and_then(|x| x.parse().ok()),
+            "--max-loaded-tools" => max_loaded = args.next().and_then(|x| x.parse().ok()),
+            "--max-trajectories" => max_traj = args.next().and_then(|x| x.parse().ok()),
+            other => {
+                eprintln!("unknown flag {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if corpus.as_os_str().is_empty() || traj_path.as_os_str().is_empty() {
+        eprintln!("eval-multiturn requires --corpus <jsonl> --trajectories <jsonl>");
+        std::process::exit(2);
+    }
+    let mut tools = load_tools_jsonl(&corpus).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    for p in &extras {
+        let mut extra = load_tools_jsonl(p).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+        if let Some(lim) = extra_limit {
+            extra.truncate(lim);
+        }
+        tools = merge_tools(tools, extra);
+    }
+    let mut traj = load_trajectories_jsonl(&traj_path).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    if let Some(m) = max_traj {
+        traj.truncate(m);
+    }
+    let n_turns: usize = traj.iter().map(|t| t.turns.len()).sum();
+    eprintln!(
+        "  multiturn  tools={}  sessions={}  turns={}",
+        tools.len(),
+        traj.len(),
+        n_turns
+    );
+    let t_build = Instant::now();
+    let index = HybridIndex::build(&tools);
+    eprintln!(
+        "  index build {:.1} ms  ·  {}  ·  {} terms",
+        t_build.elapsed().as_secs_f64() * 1e3,
+        fmt_bytes(index.memory_bytes()),
+        index.bm25().n_terms()
+    );
+
+    let base_opts = SessionOpts {
+        k,
+        min_confidence: min_conf,
+        max_loaded_tools: max_loaded,
+        ..SessionOpts::default()
+    };
+    let mut dump_opts = base_opts.clone();
+    dump_opts.mode = SessionMode::FullDump;
+    let mut naive_opts = base_opts.clone();
+    naive_opts.mode = SessionMode::NaivePerTurn;
+    let mut ap_opts = base_opts.clone();
+    ap_opts.mode = SessionMode::AppendOnly;
+
+    let dump = eval_multiturn(&tools, &index, &traj, dump_opts);
+    let naive = eval_multiturn(&tools, &index, &traj, naive_opts);
+    let ap = eval_multiturn(&tools, &index, &traj, ap_opts);
+
+    let out = io::stdout();
+    let mut w = io::BufWriter::new(out.lock());
+    print_multiturn_tables(&mut w, &dump, &naive, &ap);
+    let _ = w.flush();
+}
+
+fn print_multiturn_tables(
+    w: &mut impl Write,
+    dump: &MultiTurnReport,
+    naive: &MultiTurnReport,
+    ap: &MultiTurnReport,
+) {
+    let _ = writeln!(w);
+    let _ = writeln!(
+        w,
+        "  \x1b[1mmulti-turn prompt cache\x1b[0m  ·  real trajectories  ·  tools={}  sessions={}  turns={}  t≥2={}",
+        dump.n_tools, dump.n_sessions, dump.n_turns, dump.n_turns_t2
+    );
+    let _ = writeln!(
+        w,
+        "  pricing  Anthropic {} ${:.2}/MTok write {}× read {}×  ·  OpenAI {} ${:.2}/MTok write {}× read {}×",
+        ANTHROPIC_SONNET.name,
+        ANTHROPIC_SONNET.base_usd_per_mtok,
+        ANTHROPIC_SONNET.write_mult,
+        ANTHROPIC_SONNET.read_mult,
+        OPENAI_GPT4O.name,
+        OPENAI_GPT4O.base_usd_per_mtok,
+        OPENAI_GPT4O.write_mult,
+        OPENAI_GPT4O.read_mult
+    );
+    let _ = writeln!(w);
+    let hdr = format!(
+        "  {:<32} {:>10} {:>10} {:>12} {:>12} {:>12} {:>12} {:>10} {:>8} {:>8}",
+        "strategy",
+        "pfx hit%",
+        "tool pfx%",
+        "tool tok/t",
+        "uncached/s",
+        "write/s",
+        "read/s",
+        "recall%",
+        "p50 µs",
+        "p99 µs"
+    );
+    let _ = writeln!(w, "\x1b[2m{hdr}\x1b[0m");
+    let _ = writeln!(w, "  {}", "─".repeat(142));
+    mt_row(w, dump, false);
+    mt_row(w, naive, false);
+    mt_row(w, ap, true);
+    let _ = writeln!(w);
+    let hdr2 = format!(
+        "  {:<32} {:>16} {:>16} {:>12} {:>12}",
+        "strategy",
+        "Anth $/1k sess",
+        "OpenAI $/1k sess",
+        "avg loaded",
+        "max loaded"
+    );
+    let _ = writeln!(w, "\x1b[2m{hdr2}\x1b[0m");
+    let _ = writeln!(w, "  {}", "─".repeat(90));
+    for (r, hi) in [(dump, false), (naive, false), (ap, true)] {
+        let paint = if hi { "\x1b[32;1m" } else { "\x1b[0m" };
+        let _ = writeln!(
+            w,
+            "  {paint}{:<32} {:>16.4} {:>16.4} {:>12.2} {:>12}\x1b[0m",
+            r.strategy,
+            r.usd_per_1000_sessions_anthropic(),
+            r.usd_per_1000_sessions_openai(),
+            r.avg_loaded_end(),
+            r.loaded_end_max
+        );
+    }
+    let _ = writeln!(w);
+    let _ = writeln!(
+        w,
+        "  notes: prefix hit = entire prior prompt is a byte prefix of this prompt (turns t≥2)."
+    );
+    let _ = writeln!(
+        w,
+        "         tool pfx% = previous tool-block bytes are a prefix of this tool block."
+    );
+    let _ = writeln!(
+        w,
+        "         uncached/s write/s read/s = mean tokens per session. Dump loads the full catalog once."
+    );
+    if ap.avg_loaded_end() > (ap.n_turns as f64 / ap.n_sessions.max(1) as f64) * 3.0 {
+        let _ = writeln!(
+            w,
+            "         trade-off: append-only loaded_tools grew (avg {:.1}, max {}) — wide domain hops accumulate schemas.",
+            ap.avg_loaded_end(),
+            ap.loaded_end_max
+        );
+    }
+}
+
+fn mt_row(w: &mut impl Write, r: &MultiTurnReport, hi: bool) {
+    let paint = if hi { "\x1b[32;1m" } else { "\x1b[0m" };
+    let _ = writeln!(
+        w,
+        "  {paint}{:<32} {:>9.1}% {:>9.1}% {:>12.1} {:>12.0} {:>12.0} {:>12.0} {:>9.1}% {:>8} {:>8}\x1b[0m",
+        r.strategy,
+        r.prefix_hit_rate_pct(),
+        r.tool_block_prefix_hit_rate_pct(),
+        r.avg_tool_block_tokens(),
+        r.per_session_uncached(),
+        r.per_session_write(),
+        r.per_session_read(),
+        r.recall_pct(),
+        r.p50_us(),
+        r.p99_us()
+    );
 }
 
 fn banner(w: &mut impl Write) {
