@@ -1,0 +1,28 @@
+[package]
+name = "tool-search"
+version = "0.1.0"
+edition = "2021"
+description = "Inverted-index + hybrid retrieval for lazy-loading agent tool schemas"
+license = "MIT"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+
+[profile.bench]
+inherits = "release"
+
+[[bin]]
+name = "tool-search"
+path = "src/main.rs"
+
+[[bin]]
+name = "tool-search-server"
+path = "src/bin/server.rs"
+
+[lib]
+name = "tool_search"
+path = "src/lib.rs"

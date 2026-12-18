@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>agent-tool-search</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      background: #0c0c0c;
+      color: #d8d8d0;
+      font: 13px/1.5 "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    }
+    a { color: inherit; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    #bar {
+      flex-shrink: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0 1.25rem;
+      align-items: baseline;
+      padding: 8px 12px;
+      border-bottom: 1px solid #2a2a2a;
+      color: #8a8a84;
+      user-select: none;
+    }
+    #bar .on { color: #d8d8d0; }
+    #bar .cmd { color: #d8d8d0; cursor: pointer; }
+    #bar .cmd:hover { color: #fff; }
+    #term {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 12px 12px 8px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    #term .dim { color: #6c6c66; }
+    #term .b { font-weight: 600; color: #eee; }
+    #term .g { color: #7dce8a; }
+    #term .gb { color: #7dce8a; font-weight: 600; }
+    #term .c { color: #9bb; }
+    #term .r { color: #e07070; }
+    #prompt {
+      flex-shrink: 0;
+      display: flex;
+      align-items: baseline;
+      padding: 0 12px 12px;
+    }
+    #pfx { color: #7dce8a; white-space: pre; margin-right: 0.7ch; }
+    #in {
+      flex: 1;
+      background: transparent;
+      border: 0;
+      outline: none;
+      color: #eee;
+      font: inherit;
+      padding: 0;
+      caret-color: #7dce8a;
+    }
+    .samp { cursor: pointer; }
+    .samp:hover { color: #eee; text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <span id="status">agent-tool-search · rustc release · N=5000</span>
+    <a class="cmd" data-run="bench">./bench/demo.sh</a>
+    <a class="cmd" data-run="test">cargo test</a>
+    <a class="cmd" data-run="search">search</a>
+    <a class="cmd n" data-n="500">--n 500</a>
+    <a class="cmd n" data-n="2000">--n 2000</a>
+    <a class="cmd n on" data-n="5000">--n 5000</a>
+  </div>
+  <div id="term"></div>
+  <div id="prompt">
+    <span id="pfx">$ tool-search --n 5000 </span>
+    <input id="in" type="text" spellcheck="false" autocomplete="off" autofocus />
+  </div>
+<script>
+const SAMPLES = [
+  "refund a duplicate card charge",
+  "request PR reviewers on github",
+  "restart crashed k8s deployment",
+  "flag suspicious vendor invoice",
+  "tx inv auth"
+];
+let N = 5000;
+let busy = false;
+const term = document.getElementById("term");
+const input = document.getElementById("in");
+const pfx = document.getElementById("pfx");
+
+function ansi(s) {
+  const esc = (t) => t.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  let html = "";
+  let cur = [];
+  const open = () => cur.length ? `<span class="${cur.join(" ")}">` : "";
+  const close = () => cur.length ? "</span>" : "";
+  const parts = String(s).split(/\x1b\[/);
+  html += esc(parts[0]);
+  for (let i = 1; i < parts.length; i++) {
+    const m = parts[i].match(/^([0-9;]*)m([\s\S]*)$/);
+    if (!m) { html += esc(parts[i]); continue; }
+    html += close();
+    cur = [];
+    m[1].split(";").forEach((code) => {
+      if (code === "1") cur.push("b");
+      if (code === "2") cur.push("dim");
+      if (code === "32") cur.push("g");
+      if (code === "36") cur.push("c");
+      if (code === "31") cur.push("r");
+    });
+    if (m[1] === "32;1" || m[1].includes("32") && m[1].includes("1")) {
+      cur = ["gb"];
+    }
+    html += open() + esc(m[2]);
+  }
+  return html;
+}
+
+function write(cmd, body, dim) {
+  const d = document.createElement("div");
+  if (cmd) d.innerHTML += `<span class="g">$ ${esc(cmd)}</span>\n`;
+  d.innerHTML += dim ? `<span class="dim">${esc(body)}</span>` : ansi(body);
+  if (!String(body).endsWith("\n")) d.innerHTML += "\n";
+  term.appendChild(d);
+  term.scrollTop = term.scrollHeight;
+}
+function esc(t) {
+  return String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+}
+function setBusy(v) {
+  busy = v;
+  input.disabled = v;
+}
+
+function setN(n) {
+  N = n;
+  pfx.textContent = "$ tool-search --n " + n + "\u00a0";
+  document.querySelectorAll(".n").forEach((a) => {
+    a.classList.toggle("on", Number(a.dataset.n) === n);
+  });
+  paintStatus();
+}
+
+let statusMeta = { rustc: "rustc release", sizes: [] };
+function paintStatus() {
+  const sz = (statusMeta.sizes || []).find((x) => x.n === N);
+  const bytes = sz ? (sz.index_bytes >= 1048576
+    ? (sz.index_bytes / 1048576).toFixed(1) + " MiB index"
+    : (sz.index_bytes / 1024).toFixed(1) + " KiB index") : "";
+  const rustc = (statusMeta.rustc || "rustc release").replace(/^rustc /, "rustc ");
+  document.getElementById("status").textContent =
+    `agent-tool-search · ${rustc} · N=${N}` + (bytes ? ` · ${bytes}` : "");
+}
+
+async function loadStatus() {
+  const d = await (await fetch("/api/status")).json();
+  statusMeta = d;
+  paintStatus();
+}
+
+async function runBench(live) {
+  if (busy) return;
+  setBusy(true);
+  const cmd = "./bench/demo.sh" + (live ? "  # live re-run" : "");
+  write(cmd, "running 130-query suite against in-process indexes…\n", true);
+  try {
+    const r = await fetch("/api/bench", { method: live ? "POST" : "GET" });
+    const d = await r.json();
+    term.lastChild.remove();
+    write(cmd, d.ansi || JSON.stringify(d, null, 2));
+    const hint = document.createElement("div");
+    hint.className = "dim";
+    hint.textContent = "# samples  (click a line)";
+    term.appendChild(hint);
+    SAMPLES.forEach((q) => {
+      const line = document.createElement("div");
+      line.className = "dim samp";
+      line.dataset.q = q;
+      line.textContent = `#   tool-search --n ${N} "${q}"`;
+      term.appendChild(line);
+    });
+    term.scrollTop = term.scrollHeight;
+  } catch (e) {
+    write("", String(e.message) + "\n");
+  }
+  setBusy(false);
+  input.focus();
+}
+
+async function runTest(live) {
+  if (busy) return;
+  setBusy(true);
+  write("cargo test --release --lib", "…\n", true);
+  try {
+    const r = await fetch("/api/test", { method: live ? "POST" : "GET" });
+    const d = await r.json();
+    term.lastChild.remove();
+    write("cargo test --release --lib", d.ansi || "");
+  } catch (e) {
+    write("", String(e.message) + "\n");
+  }
+  setBusy(false);
+  input.focus();
+}
+
+async function runSearch(q) {
+  q = String(q || "").trim();
+  if (!q || busy) return;
+  setBusy(true);
+  const cmd = `tool-search --n ${N} "${q}"`;
+  write(cmd, "");
+  try {
+    const r = await fetch("/api/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ q, n: N })
+    });
+    const d = await r.json();
+    if (d.error) write("", d.error + "\n");
+    else write("", d.ansi);
+  } catch (e) {
+    write("", String(e.message) + "\n");
+  }
+  setBusy(false);
+  input.focus();
+}
+
+function parseLine(line) {
+  line = line.trim();
+  if (!line) return;
+  if (line === "./bench/demo.sh" || line === "bench" || line.startsWith("./bench")) {
+    runBench(true); return;
+  }
+  if (line === "cargo test" || line.startsWith("cargo test")) {
+    runTest(true); return;
+  }
+  const n = line.match(/--n\s+(\d+)/);
+  if (n) setN(Number(n[1]));
+  let q = line.replace(/^tool-search\s+/, "").replace(/--n\s+\d+\s*/, "").trim();
+  if ((q.startsWith('"') && q.endsWith('"')) || (q.startsWith("'") && q.endsWith("'"))) {
+    q = q.slice(1, -1);
+  }
+  if (q === "search" || q === "") {
+    input.focus(); return;
+  }
+  runSearch(q);
+}
+
+document.getElementById("bar").addEventListener("click", (e) => {
+  const a = e.target.closest("[data-run],[data-n]");
+  if (!a) return;
+  if (a.dataset.n) { setN(Number(a.dataset.n)); return; }
+  if (a.dataset.run === "bench") runBench(true);
+  if (a.dataset.run === "test") runTest(true);
+  if (a.dataset.run === "search") input.focus();
+});
+
+term.addEventListener("click", (e) => {
+  const t = e.target.closest(".samp");
+  if (!t || !t.dataset.q) return;
+  runSearch(t.dataset.q);
+});
+
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    const v = input.value;
+    input.value = "";
+    parseLine(v);
+  }
+});
+
+(async () => {
+  await loadStatus();
+  setN(5000);
+  write("", "agent-tool-search  std http  ·  real BM25F + i8 hybrid, not a mock\nclick a command or type a query after the prompt\n", true);
+  await runBench(false);
+  input.focus();
+})();
+</script>
+</body>
+</html>
