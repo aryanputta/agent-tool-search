@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -169,7 +168,17 @@ def parquet_to_records(path: Path) -> list[dict]:
     try:
         import pyarrow.parquet as pq
     except ImportError:
-        os.system(f"{sys.executable} -m pip install -q 'numpy>=2' pyarrow")
+        import subprocess
+
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", "-q", "numpy>=2", "pyarrow"]
+        )
+        import site
+
+        if hasattr(site, "getusersitepackages"):
+            user_site = site.getusersitepackages()
+            if user_site and user_site not in sys.path:
+                sys.path.append(user_site)
         import pyarrow.parquet as pq
     table = pq.read_table(path)
     return table.to_pylist()

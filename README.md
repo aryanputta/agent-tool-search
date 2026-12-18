@@ -43,6 +43,7 @@ cargo test --release
 ./bench/demo.sh --sizes 500,2000,5000,10000,20000
 ./bench/run_real_benchmarks.sh
 ./bench/run_multiturn_benchmark.sh
+./bench/run_production_benchmark.sh
 ```
 
 ## The bottleneck
@@ -83,7 +84,7 @@ Catalog and labels for the synthetic suite are deterministic (`src/dataset.rs`).
 
 Hardware: Intel Xeon, 4 cores, rustc 1.83.0, SIMD flags `avx512f avx2 avx sse4_2`.
 
-Parity: `cargo test --release` → **25 passed; 0 failed**. `cargo clippy --all-targets --release -- -D warnings` is clean.
+Parity: `cargo test --release` → **28 passed; 0 failed**. `cargo clippy --all-targets --release -- -D warnings` is clean.
 
 Eval: **135** labeled agent queries over **89** canonical tools plus synthetic fillers. Latency is CPU search only (warmup 8, 25 timed iters/query). Concurrent QPS uses `--threads 4`. **tokens/q** for tool-search / BM25-only is the sum of `schema_tokens` for the top-5 hits; dump and grep inject the full catalog.
 
@@ -298,6 +299,131 @@ Four strategies, **exact byte-level LCP**, same **200 trajectories / 745 turns**
 - Latency is **CPU `search_turn`** (index + prompt render), not GPU TTFT. Prompt-cache hits should cut TTFT on the vendor side; we do not claim a measured GPU number.
 - Token estimates are `ceil(bytes/4)` on the serialized prompt.
 
+## Production Realism: Long Context, Extra Hop & Domain Subagents
+
+Raw BFCL v3 turns are ~150 tokens. Production traces are not: a tool result is typically **2,000 tokens** (API/JSON) or **8,000 tokens** (SQL / PR diff / logs), and those bytes sit *behind* the `tools` header. Mutating that header therefore re-bills tens of thousands of dialogue tokens — unless the layout is tail-injected.
+
+`--include-search-hop` bills the extra LLM round-trip Tail-Injected actually pays when a new tool is discovered: the model emits `tool_search(...)`, schemas return in `tool_result`, then a **second forward pass** re-reads the cached prefix, writes the new schemas, and emits ~**60 output tokens**. Output rates (published, not invented): Anthropic Sonnet **$15.00 / MTok**, OpenAI GPT-4o-class **$10.00 / MTok**. Defaults stay off (`--tool-output-tokens 0`, no extra hop) so the tables above remain reproducible.
+
+`Domain-Partitioned Subagent` is the baseline real Ramp/Google-style teams run: load the **full namespace** of the top retrieval hit (not 3,129 tools in one prompt). 100% prefix hit while the trajectory stays in-domain; header swap on a cross-domain hop.
+
+```bash
+./bench/run_production_benchmark.sh
+# or one cell:
+./target/release/tool-search eval-multiturn \
+  --corpus bench/data/bfcl_multiturn.tools.jsonl \
+  --trajectories bench/data/bfcl_multiturn.trajectories.jsonl \
+  --k 5 --tool-output-tokens 2000 --include-search-hop
+```
+
+Same **200 trajectories / 745 turns**. Anth/OpenAI $/1k **include** extra-hop output when the flag is on. Latency is still CPU `search_turn`.
+
+### Dialogue size (k=5, search-hop on) — Native 129 tools · index 11.4 ms · 166.3 KiB
+
+**tool-output-tokens = 0** (raw BFCL; extra hop visible as a pure tax)
+
+| strategy | pfx hit% | recall% | Anth $/1k | OpenAI $/1k | hops/sess | out tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full Prompt Dump | 100.0 | 100.0 | 81.7520 | 60.1242 | 0.00 | 0.0 |
+| Naive Per-Turn Search | 0.2 | 75.3 | 12.6643 | **6.8047** | 0.00 | 0.0 |
+| Top-Header Append-Only | 1.3 | 77.6 | **11.5007** | 7.4724 | 0.00 | 0.0 |
+| Domain-Partitioned Subagent | 68.6 | **84.0** | 20.8457 | 13.0135 | 0.00 | 0.0 |
+| Tail-Injected Deferred | 100.0 | 77.6 | 25.0521 | 17.8189 | 3.69 | 221.4 |
+
+**Honesty:** with no dialogue behind the header, Tail-Injected **does not win**. The extra hop (~3.69 searches/session × 60 out tok, plus a full-prompt cached re-read and a second schema write) costs **$13.91 Anth / $10.30 OpenAI per 1k sessions** vs the no-hop table above. Cheapest Anth is Top-Header; cheapest OpenAI is Naive. Domain-Partitioned has the best non-dump recall (full in-domain catalog, 171 cross-domain hops).
+
+**tool-output-tokens = 2,000** (typical API/JSON tool output)
+
+| strategy | pfx hit% | uncached/sess | recall% | Anth $/1k | OpenAI $/1k |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full Prompt Dump | 100.0 | 25,363 | 100.0 | 113.2295 | 80.9242 |
+| Naive Per-Turn Search | 0.2 | 22,595 | 75.3 | 84.7828 | 45.2747 |
+| Top-Header Append-Only | 1.3 | 21,812 | 77.6 | 83.0327 | 45.6874 |
+| Domain-Partitioned Subagent | 68.6 | 16,913 | **84.0** | 67.3307 | **40.3385** |
+| Tail-Injected Deferred | 100.0 | 12,300 | 77.6 | **62.2266** | 48.1139 |
+
+**tool-output-tokens = 8,000** (heavy SQL / PR-diff / log output)
+
+| strategy | pfx hit% | uncached/sess | recall% | Anth $/1k | OpenAI $/1k |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full Prompt Dump | 100.0 | 47,713 | 100.0 | 207.6620 | 143.3242 |
+| Naive Per-Turn Search | 0.2 | 80,285 | 75.3 | 301.1383 | 160.6847 |
+| Top-Header Append-Only | 1.3 | 78,992 | 77.6 | 297.6287 | 160.3324 |
+| Domain-Partitioned Subagent | 68.6 | 52,313 | **84.0** | 206.7857 | **122.3135** |
+| Tail-Injected Deferred | 100.0 | 34,650 | 77.6 | **173.7501** | 138.9989 |
+
+Naive/Top-Header **re-bill the accumulated dialogue** on every header splice. Tail-Injected reads it at **0.10× / 0.25×**. Domain-Partitioned only re-bills on the 171 in-set domain hops, so it stays cheaper than Naive even at 8k — and **beats Tail-Injected on OpenAI** at both 2k and 8k because it pays zero extra hop.
+
+### Dialogue size (k=5, search-hop on) — + ToolRet 3,000 (3,129 tools) · index 345.5 ms · 3.6 MiB
+
+ToolRet namespaces are fat (avg **173** tools loaded, max **1,470**). That is the real subagent bill, not a 25-tool strawman.
+
+**tool-output-tokens = 0**
+
+| strategy | pfx hit% | tool tok/t | recall% | Anth $/1k | OpenAI $/1k | avg loaded |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full Prompt Dump | 100.0 | 433,624 | 100.0 | 1,981.5534 | 1,458.7191 | 3,129 |
+| Naive Per-Turn Search | 0.2 | 822 | 66.3 | 13.3637 | **7.1759** | 5.00 |
+| Top-Header Append-Only | 0.7 | 1,883 | 68.5 | **13.2895** | 8.6041 | 15.95 |
+| Domain-Partitioned Subagent | 58.2 | 27,838 | **73.5** | 335.6003 | 184.4704 | 173.47 |
+| Tail-Injected Deferred | 100.0 | 100 | 68.5 | 28.7636 | 20.3132 | 15.95 |
+
+**Honesty:** Domain-Partitioned recall beats Tail (73.5% vs 68.5%) but is **~12×** Tail and **~25×** Naive on Anthropic, because a ToolRet “domain” is not a 25-tool slice. At 0 dialogue, Tail again **loses** to Naive/Top-Header after the extra hop.
+
+**tool-output-tokens = 2,000**
+
+| strategy | pfx hit% | uncached/sess | recall% | Anth $/1k | OpenAI $/1k |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full Prompt Dump | 100.0 | 441,302 | 100.0 | 2,013.0309 | 1,479.5191 |
+| Naive Per-Turn Search | 0.2 | 22,782 | 66.3 | 85.4822 | **45.6459** |
+| Top-Header Append-Only | 0.7 | 22,337 | 68.5 | 85.1319 | 46.9541 |
+| Domain-Partitioned Subagent | 58.2 | 100,983 | **73.5** | 385.4663 | 213.2654 |
+| Tail-Injected Deferred | 100.0 | 13,166 | 68.5 | **65.9740** | 50.6682 |
+
+**tool-output-tokens = 8,000**
+
+| strategy | pfx hit% | uncached/sess | recall% | Anth $/1k | OpenAI $/1k |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full Prompt Dump | 100.0 | 463,652 | 100.0 | 2,107.4634 | 1,541.9191 |
+| Naive Per-Turn Search | 0.2 | 80,472 | 66.3 | 301.8377 | 161.0559 |
+| Top-Header Append-Only | 0.7 | 79,787 | 68.5 | 300.6595 | 162.0041 |
+| Domain-Partitioned Subagent | 58.2 | 139,323 | **73.5** | 535.0643 | 299.6504 |
+| Tail-Injected Deferred | 100.0 | 35,516 | 68.5 | **177.6055** | **141.7332** |
+
+### k = 5 / 10 / 15 recall-vs-cost (tool-output-tokens = 2,000, search-hop on)
+
+Domain-Partitioned ignores `k` for the loaded set (full namespace of top-1), so its row is constant across k.
+
+**Native 129**
+
+| k | Naive R% | Domain R% | Tail R% | Naive Anth $/1k | Domain Anth $/1k | Tail Anth $/1k | cheapest Anth |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 5 | 75.3 | **84.0** | 77.6 | 84.7828 | 67.3307 | **62.2266** | Tail-Injected |
+| 10 | 84.7 | 84.0 | **88.4** | 95.3585 | **67.3307** | 77.4679 | Domain-Partitioned |
+| 15 | 89.0 | 84.0 | **92.7** | 105.5376 | **67.3307** | 90.5543 | Domain-Partitioned |
+
+**+ ToolRet 3,129**
+
+| k | Naive R% | Domain R% | Tail R% | Naive Anth $/1k | Domain Anth $/1k | Tail Anth $/1k | cheapest Anth |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 5 | 66.3 | **73.5** | 68.5 | 85.4822 | 385.4663 | **65.9740** | Tail-Injected |
+| 10 | 74.8 | 73.5 | **77.9** | 97.2448 | 385.4663 | **88.3375** | Tail-Injected |
+| 15 | 78.8 | 73.5 | **82.6** | 108.5615 | 385.4663 | 110.1585 | Top-Header (106.7971) |
+
+OpenAI at native k=5 / 2,000 tok: Domain **$40.34** < Naive **$45.27** < Tail **$48.11**. Extra hops + historical `<|tool_result|>` writes lose to a 0.25× cache-read vendor when the domain slice is small.
+
+### Break-even (this VM)
+
+| Question | Measured answer |
+| --- | --- |
+| Does Tail-Injected still win *net* after the extra `tool_search` hop? | **Only once dialogue sits behind the header.** At 0 tok/turn it loses to Top-Header/Naive on both corpora. At 2,000 tok/turn it wins Anthropic on both corpora at k=5. At 8,000 tok/turn it wins Anthropic by a wide margin (and OpenAI on the 3,129-tool pool). |
+| When does Domain-Partitioned beat Tail on cost? | Native catalog, k≥10, 2,000 tok/turn (fixed ~17-tool namespaces, 84% recall, $67.33 vs Tail $77–$91). Also OpenAI at native 2k/8k. |
+| When does Domain-Partitioned lose badly? | Pooled ToolRet: namespaces up to 1,470 tools → **$335–$535 Anth/1k** vs Tail **$29–$178**. |
+| When does Naive beat Tail? | Raw BFCL (0 tok) on cost; OpenAI native 2,000 tok ($45.27 vs $48.11); ToolRet k=15 / 2,000 tok Anthropic ($108.56 vs $110.16). |
+| Recall vs k | Tail/Top-Header native: 77.6% → 88.4% → 92.7% at k=5/10/15. ToolRet: 68.5% → 77.9% → 82.6%. Domain stays 84.0% native / 73.5% ToolRet (namespace dump, not top-k). |
+
+Tail-Injected extra-hop output alone is **$3.32 Anth / $2.21 OpenAI per 1k sessions** (~221 output tokens/session). The rest of the hop tax is the second cached-prefix read plus a second new-schema write.
+
 ## Layout
 
 | path | role |
@@ -310,11 +436,12 @@ Four strategies, **exact byte-level LCP**, same **200 trajectories / 745 turns**
 | `src/dataset.rs` | deterministic catalog + 135 labeled queries |
 | `src/eval.rs` | R@k, MRR, NDCG@10, Completeness@10, p50/p99, concurrent QPS |
 | `src/jsonl.rs` | std-only JSONL corpus/qrel/trajectory loader |
-| `src/session.rs` | `ToolSession` / `TailInjectedSession`, `CacheStrategy`, byte-LCP accounting |
+| `src/session.rs` | `ToolSession` / `TailInjectedSession`, `CacheStrategy` (incl. `DomainPartitioned`), byte-LCP + extra-hop accounting |
 | `bench/demo.sh` | release build + test gate + scaling tables |
 | `bench/fetch_real_datasets.py` | BFCL Live + BFCL multi-turn + ToolRet → `bench/data/*.jsonl` |
 | `bench/run_real_benchmarks.sh` | fetch + `eval-dataset` for both public sets |
-| `bench/run_multiturn_benchmark.sh` | fetch + dump vs naive vs append-only on real BFCL trajectories |
+| `bench/run_multiturn_benchmark.sh` | fetch + dump vs naive vs append-only vs tail-injected on real BFCL trajectories |
+| `bench/run_production_benchmark.sh` | long-context + extra-hop + domain-subagent + k-sweep on BFCL × ToolRet |
 | `src/bin/server.rs` | HTTP playground; real search + bench + session loader |
 | `static/index.html` | single-page UI served at `/` |
 
