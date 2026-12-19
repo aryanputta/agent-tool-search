@@ -51,8 +51,8 @@ static void test_rbac(void) {
 }
 
 static void test_cost(void) {
-    /* Lean: tailCost2 2 H 0 S = 52H+102S; naive 2 H 0 = 100H */
-    assert(ats_tail_cost2(2, 100, 0, 100) == 52ull * 100 + 102ull * 100);
+    /* Lean: tailCost2Anthro 2 H 0 S; naiveCost2Anthro 2 H 0 = 100 H */
+    assert(ats_tail_cost2(2, 100, 0, 100) == 15800ull);
     assert(ats_naive_cost2(2, 100, 0) == 100ull * 100);
     assert(ats_naive_cost2(2, 100, 0) < ats_tail_cost2(2, 100, 0, 100));
     assert(ats_tail_cost2(3, 20, 40, 20) < ats_naive_cost2(3, 20, 40));

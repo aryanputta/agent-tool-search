@@ -57,8 +57,8 @@ def evalPrefixHeader (_sysLen _toolsLen d0 ins0 : Nat) : IO Unit := do
     IO.println "PREFIX_HEADER maybe"
 
 def evalCost (n H D S Hn : Nat) : IO Unit := do
-  let t := Cost.tailCost2 n H D S
-  let nv := Cost.naiveCost2 n Hn D
+  let t := Cost.tailCost2Anthro n H D S
+  let nv := Cost.naiveCost2Anthro n Hn D
   let winner := if t < nv then "tail" else if nv < t then "naive" else "tie"
   IO.println s!"COST tail2={t} naive2={nv} winner={winner}"
 

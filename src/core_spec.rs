@@ -36,20 +36,31 @@ pub fn retrieve(ids: &[u32], scores: &[u64], theta: u64) -> Vec<(u32, u64)> {
         .collect()
 }
 
+/// Doubled general cost `tailCost2 25 2 n H D S 0` (Anthropic write=25, read=2).
 pub fn tail_cost2(n: u64, h: u64, d: u64, s: u64) -> u64 {
-    let ds = d.saturating_add(s);
-    let nm1 = n.saturating_sub(1);
-    50u64
-        .saturating_mul(h.saturating_add(n.saturating_mul(ds)))
-        .saturating_add(2u64.saturating_mul(nm1).saturating_mul(h))
-        .saturating_add(ds.saturating_mul(n).saturating_mul(nm1))
+    tail_cost2_gen(25, 2, n, h, d, s, 0)
 }
 
+/// Doubled general cost `naiveCost2 25 n Hn D`.
 pub fn naive_cost2(n: u64, hn: u64, d: u64) -> u64 {
-    50u64
-        .saturating_mul(n)
-        .saturating_mul(hn)
-        .saturating_add(25u64.saturating_mul(d).saturating_mul(n).saturating_mul(n.saturating_add(1)))
+    naive_cost2_gen(25, n, hn, d)
+}
+
+/// `2 w H + 2 w n D + 2 w n S + 2 w n E + 2 r (n-1) H + r n (n-1) (D+S)`.
+pub fn tail_cost2_gen(w: u64, r: u64, n: u64, h: u64, d: u64, s: u64, e: u64) -> u64 {
+    let nm1 = n.saturating_sub(1);
+    2u64.saturating_mul(w).saturating_mul(h)
+        .saturating_add(2u64.saturating_mul(w).saturating_mul(n).saturating_mul(d))
+        .saturating_add(2u64.saturating_mul(w).saturating_mul(n).saturating_mul(s))
+        .saturating_add(2u64.saturating_mul(w).saturating_mul(n).saturating_mul(e))
+        .saturating_add(2u64.saturating_mul(r).saturating_mul(nm1).saturating_mul(h))
+        .saturating_add(r.saturating_mul(n).saturating_mul(nm1).saturating_mul(d.saturating_add(s)))
+}
+
+/// `2 w n Hn + w n (n+1) D`.
+pub fn naive_cost2_gen(w: u64, n: u64, hn: u64, d: u64) -> u64 {
+    2u64.saturating_mul(w).saturating_mul(n).saturating_mul(hn)
+        .saturating_add(w.saturating_mul(n).saturating_mul(n.saturating_add(1)).saturating_mul(d))
 }
 
 /// Run the shared vector language used by `lake exe verify-spec` and `ats-c spec`.

@@ -101,13 +101,14 @@ bool ats_ns_allowed(const char *ns, const char *const *allow, size_t n_allow) {
 }
 
 uint64_t ats_tail_cost2(uint64_t n, uint64_t H, uint64_t D, uint64_t S) {
-    uint64_t ds = D + S;
+    /* Anthropic doubled rates w=25, r=2, E=0 (matches Lean tailCost2Anthro). */
     uint64_t nm1 = n ? n - 1 : 0;
-    return 50ull * (H + n * ds) + 2ull * nm1 * H + ds * n * nm1;
+    return 2ull * 25ull * H + 2ull * 25ull * n * D + 2ull * 25ull * n * S
+         + 2ull * 2ull * nm1 * H + 2ull * n * nm1 * (D + S);
 }
 
 uint64_t ats_naive_cost2(uint64_t n, uint64_t Hn, uint64_t D) {
-    return 50ull * n * Hn + 25ull * D * n * (n + 1ull);
+    return 2ull * 25ull * n * Hn + 25ull * n * (n + 1ull) * D;
 }
 
 /* ---------- tokenize ---------- */
